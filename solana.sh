@@ -164,7 +164,7 @@ fi
 sudo="sudo -u $USER"
 CFGFILE=${tool%/*}/${pkg_name}.conf
 LOGFILE=${tool%/*}/${pkg_name}.log
-PIDFILE=${tool%/*}/ACTION.pid
+PIDFILE=${tool%/*}/locks/NAME.pid
 cleanup=${tool%/*}/${pkg_name}.cleanup
 lastmsg=${tool%/*}/${pkg_name}.lastmsg
 oldunit=${tool%/*}/${pkg_name}.oldunit
@@ -548,7 +548,7 @@ while test $# -gt 0; do
 			[ "$1" == 'wait-for-restart' ] && action=wait4r
 			if [[ "txvote" == *${1}* ]]; then
 				# we need watchdog to be idle here
-				PIDFILE=${tool%/*}/watchdog.pid
+				pid_action=watchdog
 				PIDWAIT=${lock_timeout}
 			fi
 		fi
@@ -709,7 +709,7 @@ pubkey(){ is_pubkey "$1" && echo "$1" || ${keygen} pubkey "$1"; }
 export_(){ [ -z "$1" ] && error ${err_arg}; local var=$1; echo ${!var}; }
 get_gov(){ [ "${cpu_gov}" != 'disabled' ] && echo ${cpu_gov} || echo ${cpu_gov_default}; }
 monitor(){ ${cmd_user} ${env_keep} ${validator} -l ${ledger} monitor; }
-on_boot(){ date >${wd_boot} 2>/dev/null; log "$(rm -fv ${oldunit})"; log "$(rm -fv ${tool%/*}/*.pid)"; }
+on_boot(){ date >${wd_boot} 2>/dev/null; log "$(rm -fv ${oldunit})"; }
 ps_args(){ echo `ps ax -o args | grep ${1:-.}`; }
 starter(){ if [ -z "${reboot}" ]; then ${cmd_reload} && ${cmd_start} && date >${wd_start} 2>/dev/null; else echo 'no-start'; fi; }
 stopper(){ ${cmd_stop}; if [ -s "${oldunit}" ]; then rm -f ${oldunit} && setup_log ${log}; else echo 'no-leftover'; fi; }
@@ -833,28 +833,100 @@ mkalias(){
 	[ -n "${!var}" ] && echo ${!var} || echo ${var:1:${len}}
 }
 
+pid_flock(){
+	if command -v flock >/dev/null 2>&1; then
+		flock -n "$1"
+	else
+		# macOS has no flock command; Ruby uses the same kernel locking API.
+		command -v ruby >/dev/null 2>&1 || { LOG=y error "${err_pkg_missing//PKG/flock}"; }
+		ruby --disable-gems -e 'exit(File.for_fd(Integer(ARGV[0]), "a").flock(File::LOCK_EX | File::LOCK_NB) ? 0 : 1)' "$1"
+	fi
+}
 pid_lock(){
-	LOG=y
-	while [ -f "$1" ] && kill -0 $(<$1) &>/dev/null; do # ex: ps -p $$
-		if [ "${2:-0}" == 0 ]; then
-			error ${err_pid_exists//FILE/$1}
-		elif (( $SECONDS >= ${2:-0} )); then
-			local str=${err_pid_lock//FILE/$1}
-			error ${str//TIME/$(elapsed ${2:-0})}
+	local file=$1 timeout=${2:-0} mode=${3:-error} i fd=10 status started=$SECONDS
+	
+	# Nested calls borrow the existing descriptor, including in command substitutions.
+	for i in "${!pid_lock_files[@]}"; do
+		if [ "${pid_lock_files[$i]}" == "${file}" ]; then
+			pid_lock_depths[$i]=$((${pid_lock_depths[$i]}+1))
+			return 0
+		fi
+	done
+	
+	# Never unlink lock files: another caller may already have the inode open.
+	${sudo} mkdir -p "$(dirname "${file}")" && ${sudo} touch "${file}" \
+		|| { LOG=y error "${err_pid_write//FILE/${file}}"; }
+	while [ -e "/dev/fd/${fd}" ]; do fd=$((fd+1)); done
+	eval "exec ${fd}>>\"\${file}\"" || { LOG=y error "${err_pid_write//FILE/${file}}"; }
+	while true; do
+		status=0
+		pid_flock "${fd}" || status=$?
+		[ "${status}" -eq 0 ] && break
+		if [ "${status}" -ne 1 ]; then
+			eval "exec ${fd}>&-"
+			LOG=y error "${err_pid_write//FILE/${file}}"
+		fi
+		if [ "${timeout}" -eq 0 ] || (( SECONDS-started >= timeout )); then
+			eval "exec ${fd}>&-"
+			[ "${mode}" == try ] && return 1
+			if [ "${timeout}" -eq 0 ]; then
+				LOG=y error "${err_pid_exists//FILE/${file}}"
+			else
+				local str=${err_pid_lock//FILE/${file}}
+				LOG=y error "${str//TIME/$(elapsed ${timeout})}"
+			fi
 		fi
 		sleep 1
 	done
 	
-	# make sure the lock file is removed on exit
-	local str=`trap -p EXIT`
-	[ -z "${str}" ] && trap "pid_unlock $1" EXIT
-	
-	# create a lock file
-	echo -n $$ | ${sudo} tee $1 >/dev/null || error ${err_pid_write//FILE/$1}
-	SECONDS=0
-	unset LOG
+	i=0
+	while [ -n "${pid_lock_files[$i]}" ]; do i=$((i+1)); done
+	pid_lock_files[$i]=${file}
+	pid_lock_fds[$i]=${fd}
+	pid_lock_depths[$i]=1
+	pid_lock_owners[$i]=${BASHPID:-$$}:${BASH_SUBSHELL:-0}
+	if [ "${pid_lock_trap_set}" != 1 ]; then
+		local previous=$(trap -p EXIT)
+		if [ -n "${previous}" ]; then
+			previous=${previous#trap -- }; previous=${previous% EXIT}
+			eval "pid_lock_exit_command=${previous}"
+		fi
+		trap 'pid_cleanup "$@"' EXIT
+		pid_lock_trap_set=1
+	fi
+	: > "${file}" && printf '%s' "${BASHPID:-$$}" >&${fd} || { LOG=y error "${err_pid_write//FILE/${file}}"; }
 }
-pid_unlock(){ ${sudo} rm -f $1; }
+pid_unlock(){
+	local file=$1 i fd
+	for i in "${!pid_lock_files[@]}"; do
+		[ "${pid_lock_files[$i]}" == "${file}" ] || continue
+		if [ "${pid_lock_depths[$i]}" -gt 1 ]; then
+			pid_lock_depths[$i]=$((${pid_lock_depths[$i]}-1))
+			return 0
+		fi
+		if [ "${pid_lock_owners[$i]}" == "${BASHPID:-$$}:${BASH_SUBSHELL:-0}" ]; then
+			: > "${file}" || :
+		fi
+		# Closing a borrowed descriptor cannot unlock the parent's copy.
+		fd=${pid_lock_fds[$i]}
+		eval "exec ${fd}>&-"
+		unset 'pid_lock_files[i]' 'pid_lock_fds[i]' 'pid_lock_depths[i]' 'pid_lock_owners[i]'
+		return 0
+	done
+	return 0
+}
+pid_cleanup(){
+	local status=$? i
+	for i in "${!pid_lock_files[@]}"; do
+		pid_lock_depths[$i]=1
+		pid_unlock "${pid_lock_files[$i]}"
+	done
+	if [ -n "${pid_lock_exit_command}" ]; then
+		# Preserve the exit status seen by any handler installed before locking.
+		if (exit "${status}"); then eval "${pid_lock_exit_command}"; else eval "${pid_lock_exit_command}"; fi
+	fi
+	return "${status}"
+}
 
 remount(){
 	[ -z "$1" ] && return 0
@@ -1815,6 +1887,12 @@ wait4r(){
 
 trim(){
 	is_dryrun || is_linux || { warn ${err_unsupported_os}; return; }
+	local trim_lock=${PIDFILE//NAME/trim}
+	# An internal call must skip an active trim, even when --force bypasses the TTL.
+	if ! pid_lock "${trim_lock}" 0 try; then
+		log "${err_pid_exists//FILE/${trim_lock}}"
+		return 0
+	fi
 	
 	# check if the threshold is met
 	if [ -f "${trimmed}" ]; then
@@ -1827,6 +1905,7 @@ trim(){
 				warn ${str} ${tip_forced}
 			else
 				warn ${str} ${tip_force}
+				pid_unlock "${trim_lock}"
 				return
 			fi
 		fi
@@ -1834,23 +1913,40 @@ trim(){
 	
 	# run trim
 	info ${msg_trim_notice}
+	local status=0
 	wait4r ${trim_idle_time} && log "${msg_log_start//CLIENT/${client}}" && SECONDS=0 \
 	&& ${cmd_trim} >>$LOGFILE && log "${msg_log_stop//TIME/$(elapsed $SECONDS)}" \
-	&& ${sudo} touch ${trimmed} && ok
+	&& ${sudo} touch ${trimmed} && ok || status=$?
+	pid_unlock "${trim_lock}"
+	return "${status}"
 }
 
 start(){
 	is_dryrun || is_linux || { warn ${err_unsupported_os}; return; }
-	wait4e $1 && starter && ok
+	wait4e $1 || return $?
+	local control_lock=${PIDFILE//NAME/validator-control} status=0
+	pid_lock "${control_lock}" "${lock_timeout}"
+	starter && ok || status=$?
+	pid_unlock "${control_lock}"
+	return "${status}"
 }
 
 stop(){
 	is_dryrun || is_linux || { warn ${err_unsupported_os}; return; }
-	wait4e $1 && stopper && ok
+	wait4e $1 || return $?
+	local control_lock=${PIDFILE//NAME/validator-control} watchdog_lock=${PIDFILE//NAME/watchdog} status=0
+	pid_lock "${control_lock}" "${lock_timeout}"
+	pid_lock "${watchdog_lock}" "${lock_timeout}"
+	stopper && ok || status=$?
+	pid_unlock "${watchdog_lock}"
+	pid_unlock "${control_lock}"
+	return "${status}"
 }
 
 restart(){
 	is_dryrun || is_linux || { warn ${err_unsupported_os}; return; }
+	local control_lock=${PIDFILE//NAME/validator-control} watchdog_lock=${PIDFILE//NAME/watchdog}
+	pid_lock "${control_lock}" "${lock_timeout}"
 	
 	# prepare the cleanup
 	[ "${clean}" == 'all' ] && clean='ledger,accounts,snapshots'
@@ -1908,7 +2004,13 @@ restart(){
 	
 	trim # trim all mounted FS
 	[ -z "${now}" ] && info ${msg_restart_window}
-	wait4r && stopper && ${cmd_move} && ${cmd_link} && clean_data && ${cmd_reboot} && starter && ok
+	local status=0 watchdog_locked=0
+	wait4r && pid_lock "${watchdog_lock}" "${lock_timeout}" && watchdog_locked=1 \
+	&& stopper && ${cmd_move} && ${cmd_link} && clean_data && ${cmd_reboot} \
+	&& pid_unlock "${watchdog_lock}" && watchdog_locked=0 && starter && ok || status=$?
+	if [ "${watchdog_locked}" == 1 ]; then pid_unlock "${watchdog_lock}"; fi
+	pid_unlock "${control_lock}"
+	return "${status}"
 }
 # END start/stop/restart
 
@@ -1925,10 +2027,12 @@ update(){
 	
 	# ensure systemd is configured
 	[ -z "${systemd}" ] && error ${err_systemd}
+	local control_lock=${PIDFILE//NAME/validator-control}
+	pid_lock "${control_lock}" "${lock_timeout}"
 	
 	# ensure watchdog is paused
-	local lock=${tool%/*}/watchdog.pid
-	pid_lock ${lock} ${lock_timeout} # this unsets LOG
+	local watchdog_lock=${PIDFILE//NAME/watchdog}
+	pid_lock "${watchdog_lock}" "${lock_timeout}"
 	
 	# default client: agave
 	local oTAG=$TAG
@@ -1955,7 +2059,7 @@ update(){
 	# TAG may be unset, read from systemd, or provided via CLI
 	if [ -z "${version}" ]; then
 		# no `version` CLI argument is provided, display the menu
-		local version; version=$(menu_version ${repo}) || return
+		local version; version=$(menu_version ${repo}) || { local status=$?; pid_unlock "${watchdog_lock}"; pid_unlock "${control_lock}"; return "${status}"; }
 		TAG=$(make_tag $TAG ${version})
 	else
 		# `version` is provided to replace `TAG`, so drop it now
@@ -1981,6 +2085,8 @@ update(){
 			symlink $TARGET ${active} || info ${err_file_exists//FILE/${active}}
 			
 			warn ${str} ${tip_force}
+			pid_unlock "${watchdog_lock}"
+			pid_unlock "${control_lock}"
 			return
 		fi
 	fi
@@ -2084,12 +2190,13 @@ update(){
 	log "${msg_log_stop//TIME/$(elapsed $SECONDS)}"
 	
 	# resume watchdog
-	[ -n "${lock}" ] && pid_unlock ${lock}
+	[ -n "${watchdog_lock}" ] && pid_unlock ${watchdog_lock}
 	
 	# restart when called from CLI while not staked
 	! is_staked && is_main && is_running && restart || :
 	
 	unset PATCH PATCH_BUILD REPO TARGET
+	pid_unlock "${control_lock}"
 }
 # END update
 
@@ -2109,10 +2216,12 @@ fd_update(){
 	
 	# ensure systemd is configured
 	[ -z "${systemd}" ] && error ${err_systemd}
+	local control_lock=${PIDFILE//NAME/validator-control}
+	pid_lock "${control_lock}" "${lock_timeout}"
 	
 	# ensure watchdog is paused
-	local lock=${tool%/*}/watchdog.pid
-	pid_lock ${lock} ${lock_timeout} # this unsets LOG
+	local watchdog_lock=${PIDFILE//NAME/watchdog}
+	pid_lock "${watchdog_lock}" "${lock_timeout}"
 	
 	# client: firedancer
 	local oTAG=$TAG_FD
@@ -2124,7 +2233,7 @@ fd_update(){
 	# TAG may be unset, read from systemd, or provided via CLI
 	if [ -z "${version}" ]; then
 		# no `version` CLI argument is provided, display the menu
-		local version; version=$(menu_version ${repo}) || return
+		local version; version=$(menu_version ${repo}) || { local status=$?; pid_unlock "${watchdog_lock}"; pid_unlock "${control_lock}"; return "${status}"; }
 		TAG_FD=$(make_tag $TAG_FD ${version})
 	else
 		# `version` is provided to replace `TAG_FD`, so drop it now
@@ -2150,6 +2259,8 @@ fd_update(){
 			symlink $TARGET ${active} || info ${err_file_exists//FILE/${active}}
 			
 			warn ${str} ${tip_force}
+			pid_unlock "${watchdog_lock}"
+			pid_unlock "${control_lock}"
 			return
 		fi
 	fi
@@ -2203,12 +2314,13 @@ fd_update(){
 	log "${msg_log_stop//TIME/$(elapsed $SECONDS)}"
 	
 	# resume watchdog
-	[ -n "${lock}" ] && pid_unlock ${lock}
+	[ -n "${watchdog_lock}" ] && pid_unlock ${watchdog_lock}
 	
 	# restart when called from CLI while not staked
 	! is_staked && is_main && is_running && restart || :
 	
 	unset REPO TARGET
+	pid_unlock "${control_lock}"
 }
 
 # echo $(fd_sanitize $(<fd.log)); exit
@@ -2276,6 +2388,8 @@ relayer(){
 restart_relayer(){
 	is_dryrun || is_linux || { warn ${err_unsupported_os}; return; }
 	[ -f "${relayer}" ] || error ${msg_pkg_disabled//PKG/relayer}
+	local relayer_lock=${PIDFILE//NAME/relayer-control} status=0
+	pid_lock "${relayer_lock}" "${lock_timeout}"
 	
 	# The validator will only connect to the relayer after 60s of successful
 	# heartbeats. This is to avoid connection and gossip thrashing.
@@ -2283,7 +2397,9 @@ restart_relayer(){
 	
 	# can be safely restarted while the validator isn't producing blocks
 	[ -z "${now}" ] && info ${msg_restart_window}
-	wait4r ${min_idle_time} && ${cmd_reload} && ${cmd_relayer_restart} && ok
+	wait4r ${min_idle_time} && ${cmd_reload} && ${cmd_relayer_restart} && ok || status=$?
+	pid_unlock "${relayer_lock}"
+	return "${status}"
 }
 
 update_relayer(){
@@ -2292,6 +2408,8 @@ update_relayer(){
 	
 	# ensure relayerd is configured
 	[ -z "${relayerd}" ] && error ${err_systemd}
+	local relayer_lock=${PIDFILE//NAME/relayer-control}
+	pid_lock "${relayer_lock}" "${lock_timeout}"
 	
 	# client: jito-relayer
 	local oTAG=$RELAYER_TAG
@@ -2304,7 +2422,7 @@ update_relayer(){
 	# TAG may be unset, read from systemd, or provided via CLI
 	if [ -z "${version}" ]; then
 		# no `version` CLI argument is provided, display the menu
-		local version; version=$(menu_version ${repo}) || return
+		local version; version=$(menu_version ${repo}) || { local status=$?; pid_unlock "${relayer_lock}"; return "${status}"; }
 		RELAYER_TAG=$(make_tag $RELAYER_TAG ${version})
 	else
 		# `version` is provided to replace `RELAYER_TAG`, so drop it now
@@ -2330,6 +2448,7 @@ update_relayer(){
 			symlink $TARGET ${active} || info ${err_file_exists//FILE/${active}}
 			
 			warn ${str} ${tip_force}
+			pid_unlock "${relayer_lock}"
 			return
 		fi
 	fi
@@ -2382,6 +2501,7 @@ update_relayer(){
 	! is_staked && is_main && relayer_running && restart_relayer || :
 	
 	unset REPO TARGET
+	pid_unlock "${relayer_lock}"
 }
 # END jito-relayer
 
@@ -3372,6 +3492,8 @@ get_vote_history(){
 }
 txvote(){
 	is_dryrun || is_linux || { warn ${err_unsupported_os}; return; }
+	local watchdog_lock=${PIDFILE//NAME/watchdog}
+	pid_lock "${watchdog_lock}" "${lock_timeout}"
 	[ -n "${ssh_host}" ]   || error ${err_bind} # required to transfer state
 	[ -n "${auth_voter}" ] || error ${err_auth_voter}
 	[ -s "${auth_voter}" ] || error ${err_file_read//FILE/${auth_voter}}
@@ -3444,10 +3566,13 @@ txvote(){
 	local elapsed=$(($(date +%s)-$started))
 	local err=$(fd_sanitize $(echo "${res}" | grep -E -i 'err|failed'))
 	log "${msg_log_stop//TIME/$(elapsed $elapsed)}" && [ ${status} -eq 0 ] && ok || error ${err}
+	pid_unlock "${watchdog_lock}"
 }
 
 rxvote(){
 	is_dryrun || is_linux || { warn ${err_unsupported_os}; return; }
+	local watchdog_lock=${PIDFILE//NAME/watchdog}
+	pid_lock "${watchdog_lock}" "${lock_timeout}"
 	# ssh_host is not required to start voting
 	[ -n "${auth_voter}" ] || error ${err_auth_voter}
 	[ -s "${auth_voter}" ] || error ${err_file_read//FILE/${auth_voter}}
@@ -3482,16 +3607,19 @@ rxvote(){
 		local last_vote=`echo "${votes}" | jq -r '.current[0].lastVote // .delinquent[0].lastVote'`
 		if ! is_num ${cluster_slot} || ! is_num ${slot} || ! is_num ${finalized} || ! is_num ${last_vote}; then
 			warn ${err_state_unknown}
+			pid_unlock "${watchdog_lock}"
 			return 2
 		fi
 		if (( ${slot} < ${cluster_slot} )); then
 			str=${err_slot_behind//SLOT/${slot}}
 			warn "${str//TIP/${cluster_slot}}"
+			pid_unlock "${watchdog_lock}"
 			return 2
 		fi
 		if (( ${finalized} <= ${last_vote} )); then
 			str=${err_slot_not_finalized//SLOT/${finalized}}
 			warn "${str//VOTE/${last_vote}}"
+			pid_unlock "${watchdog_lock}"
 			return 2
 		fi
 		fd_enabled || cmd_id+=' --do-not-require-vote-history'
@@ -3531,11 +3659,14 @@ rxvote(){
 	&& { res=`${cmd_ln} 2>&1` || status=1; log "${res}"; }
 	local err=$(fd_sanitize $(echo "${res}" | grep -E -i 'err|failed'))
 	log "${msg_log_stop//TIME/$(elapsed $SECONDS)}" && [ ${status} -eq 0 ] && ok || error ${err}
+	pid_unlock "${watchdog_lock}"
 }
 
 # simplified version of txvote() without transferring vote history
 vote_off(){
 	is_dryrun || is_linux || { warn ${err_unsupported_os}; return; }
+	local watchdog_lock=${PIDFILE//NAME/watchdog}
+	pid_lock "${watchdog_lock}" "${lock_timeout}"
 	# ssh_host is not required to stop voting
 	[ -n "${auth_voter}" ] || error ${err_auth_voter}
 	[ -s "${auth_voter}" ] || error ${err_file_read//FILE/${auth_voter}}
@@ -3567,6 +3698,7 @@ vote_off(){
 	&& { res=`${cmd_id} 2>&1` || status=1; log "$(fd_sanitize ${res})"; }
 	local err=$(fd_sanitize $(echo "${res}" | grep -E -i 'err|failed'))
 	log "${msg_log_stop//TIME/$(elapsed $SECONDS)}" && [ ${status} -eq 0 ] && ok || error ${err}
+	pid_unlock "${watchdog_lock}"
 }
 
 vote_on(){
@@ -3576,6 +3708,8 @@ vote_on(){
 
 watchdog(){
 	is_dryrun || is_linux || { warn ${err_unsupported_os}; return; }
+	local watchdog_lock=${PIDFILE//NAME/watchdog}
+	pid_lock "${watchdog_lock}" "${lock_timeout}"
 	LOG=y; rotate $LOGFILE
 	# Possible scenarios of what can cause a failover to be triggered:
 	#
@@ -3647,6 +3781,7 @@ watchdog(){
 		save_wd 'D'
 		[ -n "${ssh_host}" ] && ssh_close "${ssh_user}" "${ssh_host}" "${ssh_port}"
 		ok ${msg_wd_disabled}
+		pid_unlock "${watchdog_lock}"
 		return 0;;
 	on)
 		[ -f "${wd_boot}" ] && ${sudo} rm -f ${wd_boot}
@@ -3654,6 +3789,7 @@ watchdog(){
 		save_wd 'N'
 		[ -n "${ssh_host}" ] && ssh_open "${ssh_user}" "${ssh_host}" "${ssh_port}"
 		ok ${msg_wd_enabled}
+		pid_unlock "${watchdog_lock}"
 		return 0;;
 	status)
 		case ${ready} in
@@ -3661,6 +3797,7 @@ watchdog(){
 		R) info ${msg_wd_disabled_recheck};;
 		*) is_num "${ready}" && info ${msg_wd_disabled_cooldown} || info ${msg_wd_enabled};;
 		esac
+		pid_unlock "${watchdog_lock}"
 		return 0;;
 	*)
 		if [ -n "$1" ]; then
@@ -4030,6 +4167,7 @@ watchdog(){
 	save_wd
 	
 	unset LOG SMS
+	pid_unlock "${watchdog_lock}"
 }
 # END watchdog
 
@@ -4141,8 +4279,8 @@ validator(){
 	mklog ${log}
 	
 	# play 2a,2b failover scenarios
-	local lock=${tool%/*}/watchdog.pid
-	pid_lock ${lock} ${lock_timeout} && watchdog # this unsets LOG
+	local watchdog_lock=${PIDFILE//NAME/watchdog}
+	pid_lock "${watchdog_lock}" "${lock_timeout}" && watchdog
 	
 	# tune system performance
 	sys_tuner
@@ -4256,7 +4394,7 @@ validator(){
 	
 	# run the validator
 	log "${msg_log_start//CLIENT/${client}}" && ok
-	pid_unlock ${lock}
+	pid_unlock ${watchdog_lock}
 	
 	# firedancer
 	if fd_enabled; then
@@ -4302,7 +4440,10 @@ validator(){
 
 # main
 [ -z "${action}" ] && action=help
-pid_lock ${PIDFILE//ACTION/${action}} $PIDWAIT
+action_pidfile=${PIDFILE//NAME/${pid_action:-${action}}}
+# Service managers own daemon lifetime exclusion when exec/sudo closes these descriptors.
+pid_lock "${action_pidfile}" "${PIDWAIT:-0}"
+SECONDS=0
 ${action} "$@"
-pid_unlock $PIDFILE
+pid_unlock "${action_pidfile}"
 # EOF

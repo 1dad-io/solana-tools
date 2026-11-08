@@ -1,25 +1,30 @@
-/.ssh/
+# source checkouts and helpers
 /agave/
 /firedancer/
 /jito-relayer/
 /jito-solana/
-/keys/*.json
-/keys/relayer/
 /rakurai-validator/
 /solana-patch
 /solana-snapshot-finder
+
+# keys and node data
+/keys/*.json
+/keys/relayer/
 **/data/*
 
 # runtime
-*.bak
+/locks/
+/solana-tools.*
 *.log
-*.pid
-solana-tools.*
+
+# configuration sources are edited locally before deployment
 !/etc/**
 
 # testing
 *-test*.service
 *shellcheck*
 
+# backups and editor files
+*.bak
 *~
 .DS_Store
