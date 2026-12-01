@@ -122,6 +122,121 @@ cmp_ver(){
 make_tag(){ is_tag "$1" && echo "$1" | sed -E "s/^v${ver_re}$/v$2\2/" || echo "v$2"; }
 # END versioning
 
+# BEGIN systemd
+get_env(){ cat $FILE | sed -n "s/.*$1=\(\)/\1/p" | awk '{print $1}' | tr -d '"'; }
+get_opt(){ local v=`sed -En "s/--$1(=|[[:space:]])+//p" "$FILE"`; echo ${v} | awk -v fb="$2" '{print ($1==""?fb:$1)}'; }
+get_systemd(){
+	local files=(${tool%/*}/${moniker%%[-]*}/solana*.service)
+	echo `basename ${files[0]} .service` # pick the first
+}
+
+validator_process(){
+	local pid=$1 exe child children
+	exe=$(readlink "/proc/${pid}/exe") || return 1
+	exe=${exe%" (deleted)"}
+	case "${exe##*/}" in
+		agave-validator|firedancer) echo "${pid} ${exe##*/}";;
+		sudo)
+			children=$(cat "/proc/${pid}/task/${pid}/children") || return 1
+			for child in ${children}; do
+				validator_process "${child}" && return 0
+			done
+			return 1;;
+		*) return 1;;
+	esac
+}
+
+# use Linux stat field 22 identifies the process across PID reuse
+validator_starttime(){
+	local stat
+	stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+	set -- ${stat##*) }
+	[ "$1" != Z ] && printf '%s\n' "${20}"
+}
+
+validator_lifecycle(){
+	local action=$1 main=$2 target client signal found main_start target_start
+	[ -n "${main}" ] || return 0
+	[[ "${main}" =~ ^[1-9][0-9]*$ ]] && [ "${main}" -gt 1 ] || return 1
+	main_start=$(validator_starttime "${main}") || return 0
+	if found=$(validator_process "${main}"); then
+		read -r target client <<< "${found}"
+	else
+		target=${main} # startup is still in the launcher
+	fi
+	case "${action}:${client}" in
+		service-reload:agave-validator) signal=HUP;;
+		service-reload:*) return 0;;
+		service-stop:agave-validator) signal=QUIT;;
+		service-stop:*) signal=TERM;;
+	esac
+	target_start=$(validator_starttime "${target}") || return 0
+	[ "$(validator_starttime "${main}")" = "${main_start}" ] || return 0
+	kill -s "${signal}" "${target}" || { [ "$(validator_starttime "${target}")" != "${target_start}" ] || return 1; }
+	if [ "${action}" = service-stop ]; then
+		while [ "$(validator_starttime "${target}")" = "${target_start}" ] || [ "$(validator_starttime "${main}")" = "${main_start}" ]; do sleep 0.2; done
+	fi
+}
+case "$1" in service-stop|service-reload) validator_lifecycle "$1" "$2"; exit $?;; esac
+
+read_systemd(){
+	FILE=/etc/systemd/system/${systemd}.service
+	[ -s "$FILE" ] || FILE=${tool%/*}/${moniker%%[-]*}/${systemd}.service
+	[ -s "$FILE" ] || FILE=${tool%/*}/${moniker%%[-]*}/$(get_systemd).service
+	[ -s "$FILE" ] || error ${err_file_read//FILE/$FILE}
+	
+	TAG=$(get_env 'TAG')
+	keypair=$(get_opt 'identity')
+	vote_acc=$(get_opt 'vote-account')
+	
+	# make up variables used for identity transition
+	[ "${setup_unstaked}" == 1 ] && staked=${unstaked}
+	auth_voter=$(get_opt 'authorized-voter')
+	[ "${staked}" == 'authorized-voter' ] && staked=${auth_voter}
+	[ -z "${staked}" ] && staked=validator-keypair-${moniker%%[-]*}.json
+	
+	# make keypairs an absolute path
+	[ "${staked}" == "${staked##*/}" ] && staked=${keypair%/*}/${staked}
+	[ "${unstaked}" == "${unstaked##*/}" ] && unstaked=${keypair%/*}/${unstaked}
+	if ! is_pubkey ${vote_acc}; then
+		[ "${vote_acc}" == "${vote_acc##*/}" ] && vote_acc=${keypair%/*}/${vote_acc}
+	fi
+	
+	# doublezero
+	[ "${dz_keypair}" == "${dz_keypair##*/}" ] && dz_keypair=${keypair%/*}/${dz_keypair}
+	
+	ledger=$(get_opt 'ledger')
+	accounts=$(get_opt 'accounts' "${ledger}/accounts")
+	accounts_index=$(get_opt 'accounts-index-path')
+	accounts_shrink=$(get_opt 'account-shrink-path')
+	snapshots=$(get_opt 'snapshots' ${ledger})
+	snapshots_inc=$(get_opt 'incremental-snapshot-archive-path' ${snapshots})
+	snapshots_age=$(get_opt 'maximum-local-snapshot-age' 2500)
+	log=$(get_opt 'log')
+	rocksdb_shred=$(get_opt 'rocksdb-shred-compaction' 'level')
+	dynamic_port_range=$(get_opt 'dynamic-port-range' '8000-8025')
+	gossip_port=$(get_opt 'gossip-port')
+	rpc_port=$(get_opt 'rpc-port' 8899)
+	unset FILE
+}
+
+# jito-relayer
+read_relayerd(){
+	FILE=/etc/systemd/system/${relayerd}.service
+	[ -s "$FILE" ] || FILE=${tool%/*}/${moniker%%[-]*}/${relayerd}.service
+	if [ -s "$FILE" ]; then
+		RELAYER_TAG=$(get_env 'TAG')
+		relayer_keypair=$(get_opt 'keypair-path')
+		signing_key_pem=$(get_opt 'signing-key-pem-path')
+		verifying_key_pem=$(get_opt 'verifying-key-pem-path')
+	elif [ "${FUNCNAME[1]}" == 'setup' ]; then
+		unset RELAYER_TAG # could be set by an old moniker
+		[ -z "${quiet}" ] && warn ${err_file_read//FILE/$FILE.} ${err_relayer_disable}
+	fi
+	unset FILE
+}
+# END systemd
+
 # BEGIN vars/types
 empty(){ [ -z "$1" -o "$1" == 0 ]; }
 is_port(){ [[ "$1" =~ ^[0-9]{1,5}$ ]] && [ "$1" -le 65535 ]; }
@@ -139,7 +254,42 @@ is_user(){ [[ "$1" =~ ^[[:lower:]_][[:lower:][:digit:]_-]{2,15}$ ]]; }
 is_linux(){ [[ "$OSTYPE" == 'linux-gnu'* ]]; }
 is_macos(){ [[ "$OSTYPE" == 'darwin'* ]]; }
 is_dryrun(){ [ "${dryrun}" == 1 ]; }
-is_staked(){ cmp -s ${keypair} ${staked}; }
+# 0: staked, 1: unstaked, 2: identity unknown.
+is_staked(){
+	local endpoint expected response identity rc
+	if fd_enabled; then
+		# read the plain [section] and key = value settings used by our FD configs
+		endpoint=$(awk '
+			BEGIN { native="true"; rpc="true"; addr="127.0.0.1"; port=8899 }
+			{ sub(/#.*/, ""); gsub(/[[:space:]]/, "") }
+			/^\[/ { section=$0; next }
+			section=="[failover]" && /^enabled=/ { native=substr($0,9) }
+			section=="[tiles.rpc]" && /^enabled=/ { rpc=substr($0,9) }
+			section=="[tiles.rpc]" && /^rpc_listen_port=/ { port=substr($0,17) }
+			section=="[tiles.rpc]" && /^rpc_listen_address=/ { addr=substr($0,20); gsub(/^"|"$/, "", addr) }
+			END {
+				if (native=="false") print "file"
+				else if (native!="true" || rpc!="true" || port !~ /^[0-9]+$/ || port<1 || port+0>65535) exit 2
+				else {
+					if (addr=="0.0.0.0") addr="127.0.0.1"
+					print "http://" addr ":" port
+				}
+			}
+		' "${fd_conf}") || return 2
+		if [ "${endpoint}" != file ]; then
+			expected=$(pubkey "${staked}") && is_pubkey "${expected}" || return 2
+			response=$(json_rpc "${endpoint}" getIdentity) || return 2
+			identity=$(jq -er '.identity | strings' <<< "${response}") && is_pubkey "${identity}" || return 2
+			[ "${identity}" = "${expected}" ]
+			return $?
+		fi
+	fi
+	[ -s "${keypair}" ] && [ -s "${staked}" ] || return 2
+	cmp -s "${keypair}" "${staked}" && return 0
+	rc=$?
+	[ "${rc}" -eq 1 ] && return 1
+	return 2
+}
 user_chown(){ [ -n "$1" ] || error ${err_arg}; USER=$1; sudo chown -R "$USER:" ${tool%/*}; }
 user_exists(){ [[ -n `id -u "$1" 2>/dev/null` ]]; }
 [ -n "$SSH_CLIENT" ] && client=`echo $SSH_CLIENT | awk '{print $1}'` || client=systemd
@@ -270,8 +420,6 @@ read_conf(){
 	dz_fees_csv=${path}/data/fees/EPOCH.csv
 	state_ttl_seconds=`echo "scale=1; ${state_ttl_slots}/${slots_per_second}" | bc | sed 's/^\./0./'`
 	state_ttl_seconds=$(ceil ${state_ttl_seconds}) # rounded up
-	# firedancer
-	fd_conf=${path}/config.toml
 }; read_conf
 
 save_conf(){
@@ -521,6 +669,8 @@ while test $# -gt 0; do
 		shift
 		pos_args+=("$@")
 		break;;
+	--sort|--json)
+		pos_args+=("$1"); shift;;
 	-*) # extra args allowed
 		if [ "${action}" != 'relayer' -a "${action}" != 'validator' -a "${action}" != 'make_snapshot' ]; then
 			error ${err_opt_unknown//OPT/$1} ${tip_help}
@@ -530,7 +680,7 @@ while test $# -gt 0; do
 			shift
 		fi;;
 	# actions
-	export|monitor|on-boot|unswap|usage|\
+	export|monitor|mem|on-boot|unswap|usage|\
 	airdrop|balance|bind|leader-slot|optimistic-slot|slots|stakes|\
 	check-snapshot|make-snapshot|\
 	wait-for-restart|trim|start|stop|restart|update|\
@@ -559,77 +709,21 @@ while test $# -gt 0; do
 	esac
 done
 # firedancer
-[ "${fd}" == 1 ]   && action="fd_${action}"
+[ "${action}" == mem ] && [ "${fd}" != 1 ] && error "${err_fd_mem_option}"
+[ "${fd}" == 1 ] && [ "${action}" != update ] && action="fd_${action}"
+for opt in "${pos_args[@]}"; do
+	case "${opt}" in --sort|--json)
+		case "${action}" in fd_mem|validator|relayer|make_snapshot) ;; *) error "${err_opt_unknown//OPT/${opt}}";; esac;;
+	esac
+done
 [ "${poll}" == 1 ] && action=poll
 # restore positional arguments
 set -- "${pos_args[@]}"
 unset pos_args opt
 # END options-cli
 
-# BEGIN options-systemd
-get_env(){ cat $FILE | sed -n "s/.*$1=\(\)/\1/p" | awk '{print $1}' | tr -d '"'; }
-get_opt(){ local v=`sed -En "s/--$1(=|[[:space:]])+//p" "$FILE"`; echo ${v} | awk -v fb="$2" '{print ($1==""?fb:$1)}'; }
-get_systemd(){
-	local files=(${tool%/*}/${moniker%%[-]*}/solana*.service)
-	echo `basename ${files[0]} .service` # pick the first
-}
-read_systemd(){
-	FILE=/etc/systemd/system/${systemd}.service
-	[ -s "$FILE" ] || FILE=${tool%/*}/${moniker%%[-]*}/${systemd}.service
-	[ -s "$FILE" ] || FILE=${tool%/*}/${moniker%%[-]*}/$(get_systemd).service
-	[ -s "$FILE" ] || error ${err_file_read//FILE/$FILE}
-	
-	TAG=$(get_env 'TAG')
-	keypair=$(get_opt 'identity')
-	vote_acc=$(get_opt 'vote-account')
-	
-	# make up variables used for identity transition
-	[ "${setup_unstaked}" == 1 ] && staked=${unstaked}
-	auth_voter=$(get_opt 'authorized-voter')
-	[ "${staked}" == 'authorized-voter' ] && staked=${auth_voter}
-	[ -z "${staked}" ] && staked=validator-keypair-${moniker%%[-]*}.json
-	
-	# make keypairs an absolute path
-	[ "${staked}" == "${staked##*/}" ] && staked=${keypair%/*}/${staked}
-	[ "${unstaked}" == "${unstaked##*/}" ] && unstaked=${keypair%/*}/${unstaked}
-	if ! is_pubkey ${vote_acc}; then
-		[ "${vote_acc}" == "${vote_acc##*/}" ] && vote_acc=${keypair%/*}/${vote_acc}
-	fi
-	
-	# doublezero
-	[ "${dz_keypair}" == "${dz_keypair##*/}" ] && dz_keypair=${keypair%/*}/${dz_keypair}
-	
-	ledger=$(get_opt 'ledger')
-	accounts=$(get_opt 'accounts' "${ledger}/accounts")
-	accounts_index=$(get_opt 'accounts-index-path')
-	accounts_shrink=$(get_opt 'account-shrink-path')
-	snapshots=$(get_opt 'snapshots' ${ledger})
-	snapshots_inc=$(get_opt 'incremental-snapshot-archive-path' ${snapshots})
-	snapshots_age=$(get_opt 'maximum-local-snapshot-age' 2500)
-	log=$(get_opt 'log')
-	rocksdb_shred=$(get_opt 'rocksdb-shred-compaction' 'level')
-	dynamic_port_range=$(get_opt 'dynamic-port-range' '8000-8025')
-	gossip_port=$(get_opt 'gossip-port')
-	rpc_port=$(get_opt 'rpc-port' 8899)
-	unset FILE
-}; read_systemd
-
-# jito-relayer
-read_relayerd(){
-	FILE=/etc/systemd/system/${relayerd}.service
-	[ -s "$FILE" ] || FILE=${tool%/*}/${moniker%%[-]*}/${relayerd}.service
-	if [ -s "$FILE" ]; then
-		RELAYER_TAG=$(get_env 'TAG')
-		relayer_keypair=$(get_opt 'keypair-path')
-		signing_key_pem=$(get_opt 'signing-key-pem-path')
-		verifying_key_pem=$(get_opt 'verifying-key-pem-path')
-	elif [ "${FUNCNAME[1]}" == 'setup' ]; then
-		unset RELAYER_TAG # could be set by an old moniker
-		[ -z "${quiet}" ] && warn ${err_file_read//FILE/$FILE.} ${err_relayer_disable}
-	fi
-	unset FILE
-}; read_relayerd
-# END options-systemd
+read_systemd
+read_relayerd
 
 # BEGIN binaries
 set_bin(){
@@ -646,7 +740,18 @@ set_bin(){
 	ledger_tool=${bin}/agave-ledger-tool
 	
 	# firedancer
-	fdctl=${d}/fd/${TAG_FD:-active_release}/bin/fdctl
+	case "${TAG_FD}" in
+		''|active_release) ;;
+		*) is_tag "${TAG_FD}" || error "${err_fd_release//TAG/${TAG_FD}}";;
+	esac
+	fd_bin=${d}/fd/${TAG_FD:-active_release}/bin/firedancer
+	local fd_release=${TAG_FD} active=${d}/fd/active_release
+	if [ -z "${fd_release}" ] || [ "${fd_release}" == active_release ]; then
+		[ ! -L "${active}" ] || fd_release=$(readlink "${active}")
+	fi
+	fd_conf=${fd_config:-config.toml}
+	if [ -z "${fd_config}" ] && [[ "${fd_release##*/}" == *-firebam ]]; then fd_conf=config-firebam.toml; fi
+	[[ "${fd_conf}" == /* ]] || fd_conf=${tool%/*}/${moniker%%[-]*}/${fd_conf}
 	
 	# jito-relayer
 	relayer=${d}/relayer/${RELAYER_TAG:-active_release}/jito-transaction-relayer
@@ -694,10 +799,6 @@ set_cmd(){
 	cmd_relayer_status="${cmd_sudo} systemctl status ${relayerd}"
 	cmd_relayer_restart="${cmd_sudo} systemctl restart ${relayerd}"
 	
-	# firedancer
-	# fixed a bug: OPTIONS must be specified after SUBCOMMAND
-	cmd_fd="${cmd_sudo} ${fdctl} CMD --config ${fd_conf}"
-	
 	# doublezero
 	cmd_dz_restart="${cmd_sudo} systemctl restart ${dz_systemd}"
 	cmd_dz_status="${cmd_sudo} systemctl status ${dz_systemd}"
@@ -706,13 +807,13 @@ set_cmd(){
 
 # BEGIN one-liners
 pubkey(){ is_pubkey "$1" && echo "$1" || ${keygen} pubkey "$1"; }
-export_(){ [ -z "$1" ] && error ${err_arg}; local var=$1; echo ${!var}; }
+export_(){ [ -z "$1" ] && error ${err_arg}; local var=$1; if [ "${var}" == vote_history_dir ]; then get_vote_history_dir; else echo "${!var}"; fi; }
 get_gov(){ [ "${cpu_gov}" != 'disabled' ] && echo ${cpu_gov} || echo ${cpu_gov_default}; }
 monitor(){ ${cmd_user} ${env_keep} ${validator} -l ${ledger} monitor; }
 on_boot(){ date >${wd_boot} 2>/dev/null; log "$(rm -fv ${oldunit})"; }
 ps_args(){ echo `ps ax -o args | grep ${1:-.}`; }
 starter(){ if [ -z "${reboot}" ]; then ${cmd_reload} && ${cmd_start} && date >${wd_start} 2>/dev/null; else echo 'no-start'; fi; }
-stopper(){ ${cmd_stop}; if [ -s "${oldunit}" ]; then rm -f ${oldunit} && setup_log ${log}; else echo 'no-leftover'; fi; }
+stopper(){ ${cmd_stop} || return $?; if [ -s "${oldunit}" ]; then rm -f ${oldunit} && setup_log ${log}; else echo 'no-leftover'; fi; }
 symlink(){ [[ ! -L "$2" || "$(readlink -f "$2")" != "$(readlink -f "$1")" ]] && ln -sfnv "$1" "$2"; }
 truncate(){ [ -f "$1" ] || return 0; sed -e :a -e "\$q;N;$((${2:-10}+1)),\$D;ba" -i --follow-symlinks $1 2>/dev/null; }
 # END one-liners
@@ -720,7 +821,9 @@ truncate(){ [ -f "$1" ] || return 0; sed -e :a -e "\$q;N;$((${2:-10}+1)),\$D;ba"
 # BEGIN common
 assert_allowed(){
 	[ -n "$1" ] || return 0
-	local str=$(if_fn is_staked ? staked : unstaked)
+	local rc=0 str=staked
+	is_staked || rc=$?
+	case "${rc}" in 1) str=unstaked;; 2) error "${err_state_unknown}";; esac
 	[ "$1" == "${str}" ] || error ${err_not_allowed//COND/$1}
 }
 
@@ -842,10 +945,11 @@ pid_flock(){
 		ruby --disable-gems -e 'exit(File.for_fd(Integer(ARGV[0]), "a").flock(File::LOCK_EX | File::LOCK_NB) ? 0 : 1)' "$1"
 	fi
 }
+
 pid_lock(){
 	local file=$1 timeout=${2:-0} mode=${3:-error} i fd=10 status started=$SECONDS
 	
-	# Nested calls borrow the existing descriptor, including in command substitutions.
+	# nested calls borrow the existing descriptor, including in command substitutions
 	for i in "${!pid_lock_files[@]}"; do
 		if [ "${pid_lock_files[$i]}" == "${file}" ]; then
 			pid_lock_depths[$i]=$((${pid_lock_depths[$i]}+1))
@@ -853,7 +957,7 @@ pid_lock(){
 		fi
 	done
 	
-	# Never unlink lock files: another caller may already have the inode open.
+	# keep lock files because another caller may already have the inode open
 	${sudo} mkdir -p "$(dirname "${file}")" && ${sudo} touch "${file}" \
 		|| { LOG=y error "${err_pid_write//FILE/${file}}"; }
 	while [ -e "/dev/fd/${fd}" ]; do fd=$((fd+1)); done
@@ -896,6 +1000,7 @@ pid_lock(){
 	fi
 	: > "${file}" && printf '%s' "${BASHPID:-$$}" >&${fd} || { LOG=y error "${err_pid_write//FILE/${file}}"; }
 }
+
 pid_unlock(){
 	local file=$1 i fd
 	for i in "${!pid_lock_files[@]}"; do
@@ -907,7 +1012,7 @@ pid_unlock(){
 		if [ "${pid_lock_owners[$i]}" == "${BASHPID:-$$}:${BASH_SUBSHELL:-0}" ]; then
 			: > "${file}" || :
 		fi
-		# Closing a borrowed descriptor cannot unlock the parent's copy.
+		# closing a borrowed descriptor cannot unlock the parent's copy
 		fd=${pid_lock_fds[$i]}
 		eval "exec ${fd}>&-"
 		unset 'pid_lock_files[i]' 'pid_lock_fds[i]' 'pid_lock_depths[i]' 'pid_lock_owners[i]'
@@ -915,6 +1020,7 @@ pid_unlock(){
 	done
 	return 0
 }
+
 pid_cleanup(){
 	local status=$? i
 	for i in "${!pid_lock_files[@]}"; do
@@ -922,7 +1028,7 @@ pid_cleanup(){
 		pid_unlock "${pid_lock_files[$i]}"
 	done
 	if [ -n "${pid_lock_exit_command}" ]; then
-		# Preserve the exit status seen by any handler installed before locking.
+		# preserve the exit status seen by any handler installed before locking
 		if (exit "${status}"); then eval "${pid_lock_exit_command}"; else eval "${pid_lock_exit_command}"; fi
 	fi
 	return "${status}"
@@ -948,7 +1054,7 @@ backtitle(){
 	[ -f "${solana}"  ] && arr+=("$(${solana} --version 2>/dev/null | cut -d '(' -f 1 | awk '{$1=$1};1')")
 	[ -f "${relayer}" ] && arr+=("$(${relayer} --version 2>/dev/null | sed 's/transaction-//g')")
 	# firedancer
-	[ -f "${fdctl}"   ] && arr+=("fdctl $(${fdctl} version 2>/dev/null | cut -d '(' -f 1 | awk '{$1=$1};1')")
+	[ -x "${fd_bin}" ] && arr+=("firedancer $("${fd_bin}" version 2>/dev/null | cut -d '(' -f 1 | awk '{$1=$1};1')")
 	echo $(implode ', ' "${arr[@]}")
 }; BACKTITLE=$(backtitle)
 
@@ -992,6 +1098,7 @@ help(){
 	echo -e "        ${CG}jito-reload${NC}                Hot reload the Jito configuration"
 	echo -e "        ${CG}leader-slot${NC} [-1]           Show countdown to the next leader slot"
 	echo -e "        ${CG}make-snapshot${NC} <SLOT>       Create a new ledger snapshot for the given slot"
+	echo -e "        ${CG}mem${NC} --fd [--sort] [--json] Estimate Firedancer memory with the selected config"
 	echo -e "        ${CG}monitor${NC} [--fd]             Monitor the validator"
 	echo -e "        ${CG}on-boot${NC}                    Set a reboot flag for the watchdog (run by cron)"
 	echo -e "        ${CG}optimistic-slot${NC} [-1]       Show optimistic slot"
@@ -1257,7 +1364,10 @@ bind(){
 	[ "${noecho}" == 0 ] && info ${msg_bind_ip//ADDR/${bindip}}
 	
 	# determine if we're running the staked validator
-	if is_staked && [ -z "${pubkey}" ]; then
+	local stake_rc=0
+	is_staked || stake_rc=$?
+	[ "${stake_rc}" -ne 2 ] || error "${err_state_unknown}"
+	if [ "${stake_rc}" -eq 0 ] && [ -z "${pubkey}" ]; then
 		# get the binding server pubkey via RPC
 		local res
 		if res=$(json_rpc ${bindip} 'getIdentity'); then
@@ -1291,7 +1401,7 @@ bind(){
 		get_pkg ufw
 		local port=`grep Port /etc/ssh/sshd_config | awk '{print $2}'`
 		sudo ufw allow from ${bindip} to any port ${port:-22} proto tcp comment 'bind_ssh'
-		sudo ufw allow from ${bindip} to any port ${rpc_port} proto tcp comment 'bind_rpc'
+		if ! fd_enabled; then sudo ufw allow from ${bindip} to any port ${rpc_port} proto tcp comment 'bind_rpc'; fi
 		sudo ufw status | grep -q inactive && sudo ufw enable
 		sudo ufw status
 		info ${msg_pkg_configured//PKG/ufw}
@@ -1730,13 +1840,12 @@ menu_version(){
 	
 	# get the version breakdown
 	local options=()
-	if [[ "${vendor}" == *'relayer'* ]]; then
+	if [[ "${vendor}" == firedancer || "${vendor}" == firebam ]]; then
+		version=
+		if is_tag "${TAG_FD}"; then version=$(tag2ver "${TAG_FD}"); fi
+	elif [[ "${vendor}" == *'relayer'* ]]; then
 		version=$(tag2ver "$RELAYER_TAG")
 	elif [ -f "${solana}" ]; then
-		if is_tag $TAG_FD && [ "${fd}" == 1 ]; then
-			version=$(tag2ver "$TAG_FD")
-		fi
-		
 		# get validators either from the cached JSON or via an RPC call
 		if json_fetch 'validators' ${rpc_url} &>/dev/null; then
 			get_pkg jq
@@ -1868,6 +1977,10 @@ wait4e(){
 }
 
 wait4r(){
+	if fd_enabled; then
+		[ -n "${now}" ] || ! is_running || { warn "${err_fd_restart_window}"; return 2; }
+		return 0
+	fi
 	is_dryrun || is_linux || { warn ${err_unsupported_os}; return; }
 	
 	if [ -n "$1" ]; then
@@ -1888,7 +2001,7 @@ wait4r(){
 trim(){
 	is_dryrun || is_linux || { warn ${err_unsupported_os}; return; }
 	local trim_lock=${PIDFILE//NAME/trim}
-	# An internal call must skip an active trim, even when --force bypasses the TTL.
+	# an internal call must skip an active trim, even when --force bypasses the TTL
 	if ! pid_lock "${trim_lock}" 0 try; then
 		log "${err_pid_exists//FILE/${trim_lock}}"
 		return 0
@@ -1948,6 +2061,9 @@ restart(){
 	local control_lock=${PIDFILE//NAME/validator-control} watchdog_lock=${PIDFILE//NAME/watchdog}
 	pid_lock "${control_lock}" "${lock_timeout}"
 	
+	if fd_enabled && { [ -n "${clean}" ] || [ "${move}" == 1 ] || [ "${link}" == 1 ]; }; then
+		error "${err_fd_restart_data}"
+	fi
 	# prepare the cleanup
 	[ "${clean}" == 'all' ] && clean='ledger,accounts,snapshots'
 	local arr=(`echo ${clean} | tr ',' "\n"`) args=() d v
@@ -2022,6 +2138,7 @@ save_tag(){
 	local f=${tool%/*}/${moniker%%[-]*}/${3:-${systemd}}.service
 	sed -i --follow-symlinks "s/\(Environment=${name}=\)[^[:space:]]*/\1$1/" ${f} || error ${err_file_write//FILE/${f}}
 }
+
 update(){
 	# is_linux || { warn ${err_unsupported_os}; return; }
 	
@@ -2035,14 +2152,24 @@ update(){
 	pid_lock "${watchdog_lock}" "${lock_timeout}"
 	
 	# default client: agave
-	local oTAG=$TAG
+	local oTAG=$TAG status=0 use_fd=0
+	if [ -n "${TAG_FD}" ] || [ "${fd}" == 1 ]; then
+		fd_enabled || error ${msg_pkg_disabled//PKG/fd}
+		use_fd=1
+		oTAG=${TAG_FD}
+	fi
+	local release=${oTAG}
 	local branch=master
 	local tags=tags
 	local git=${git_anza}
 	local url=${url_anza}
 	local repo=agave
 	set_git(){
-		if rakurai_enabled; then
+		if [ "${use_fd}" == 1 ]; then
+			[[ "${release}" == *-firebam ]] && git=${git_firebam} || git=${git_firedancer}
+			repo=firedancer
+			url=
+		elif rakurai_enabled; then
 			branch=main
 			tags=release
 			git=${git_rakurai}
@@ -2060,277 +2187,260 @@ update(){
 	if [ -z "${version}" ]; then
 		# no `version` CLI argument is provided, display the menu
 		local version; version=$(menu_version ${repo}) || { local status=$?; pid_unlock "${watchdog_lock}"; pid_unlock "${control_lock}"; return "${status}"; }
-		TAG=$(make_tag $TAG ${version})
+		release=$(make_tag "${oTAG}" "${version}")
 	else
 		# `version` is provided to replace `TAG`, so drop it now
-		TAG=$(make_tag '' ${version}) && set_git # re-initialize
-	fi
-	
-	# set environment
-	TARGET=$HOME/.local/share/solana/install/releases/$TAG
-	local parent=${TARGET%/*}
-	local active=${parent//releases/active_release}
-	info "TAG=$TAG"
-	
-	# check if it's already installed
-	if [ -s "$TARGET/bin/${solana##*/}" ]; then
-		local str=${err_pkg_installed//PKG/$TAG}
-		if [ "${force}" == 1 ]; then
-			warn ${str} ${tip_forced}
-		else
-			# update the systemd unit file with the new tag
-			[ "$TAG" == "$oTAG" ] || save_tag $TAG
-			
-			# set new active_release
-			symlink $TARGET ${active} || info ${err_file_exists//FILE/${active}}
-			
-			warn ${str} ${tip_force}
-			pid_unlock "${watchdog_lock}"
-			pid_unlock "${control_lock}"
-			return
-		fi
+		release=$(make_tag '' "${version}")
 	fi
 	
 	log "${msg_log_start//CLIENT/${client}}" && SECONDS=0
-	if [ -z "${git}" ]; then
-		# install binaries
-		if [ -f "${installer}" ]; then
-			local cmd="${installer} init $TAG"
+	if [ "${use_fd}" == 1 ]; then
+		is_tag "${release}" || error "${err_version}"
+		set_git
+		[[ "${fd_build_jobs:-16}" =~ ^[1-9][0-9]*$ ]] || error "${err_fd_build_jobs}"
+		[ -n "${git}" ] || error "${err_git_repo}"
+		if is_dryrun; then
+			local str=${msg_fd_build//TAG/${release}}
+			info "${str//JOBS/${fd_build_jobs:-16}}"
 		else
-			[ -n "${url}" ] || ${err_url}
-			get_pkg curl
-			local res
-			res=`curl -sSfL ${url//VERSION/$TAG} 2>&1` || error ${res}
-			sh -c "${res}"
+			is_linux || error "${err_unsupported_os}"
+			fd_install_release "${release}" "${git}" "${tool%/*}/${repo}" || status=$?
+			if [ "${status}" -eq 0 ]; then
+				TAG_FD=${release}
+				set_bin && set_cmd && ok "${msg_fd_selected//TAG/${release}}" || status=$?
+			fi
 		fi
-		export PATH="$HOME/.local/share/solana/install/active_release/bin:$PATH"
 	else
-		# build from source
-		REPO=${tool%/*}/${repo}
+		TAG=${release}
+		set_git
+		# set environment
+		TARGET=$HOME/.local/share/solana/install/releases/$TAG
+		local parent=${TARGET%/*}
+		local active=${parent//releases/active_release}
+		info "TAG=$TAG"
 		
-		get_pkg curl git
-		if [ ! -f "$HOME/.cargo/env" ]; then
-			curl ${url_rust} -sSf | sh
-			source $HOME/.cargo/env
-			rustup component add rustfmt
-			rustup update
-			if is_macos; then
-				get_pkg protobuf
+		# check if it's already installed
+		if [ -s "$TARGET/bin/${solana##*/}" ]; then
+			local str=${err_pkg_installed//PKG/$TAG}
+			if [ "${force}" == 1 ]; then
+				warn ${str} ${tip_forced}
 			else
-				sudo apt update
-				sudo apt install libclang-dev libssl-dev libudev-dev pkg-config zlib1g-dev llvm clang cmake make libprotobuf-dev protobuf-compiler -y &>/dev/null
+				# update the systemd unit file with the new tag
+				[ "$TAG" == "$oTAG" ] || save_tag $TAG
+				
+				# set new active_release
+				symlink $TARGET ${active} || info ${err_file_exists//FILE/${active}}
+				
+				warn ${str} ${tip_force}
+				pid_unlock "${watchdog_lock}"
+				pid_unlock "${control_lock}"
+				return
 			fi
 		fi
 		
-		if [ ! -d "$REPO/.git" ]; then
-			git -C ${tool%/*} clone ${git} ${repo} --recurse-submodules
-			cd $REPO
-		else
-			cd $REPO
-			git fetch --all
-			git reset --hard origin/${branch}
-			git clean -fd
-		fi
-		export TAG=$TAG
-		git checkout ${tags}/$TAG
-		git submodule update --init --recursive
-		
-		# apply patches
-		find_conf(){ find -L $1 -maxdepth 1 -type f -name '*mostly*' ! -name '*~' | sort | head -n 1; }
-		PATCH=${tool%/*}/solana-patch
-		PATCH_BUILD=0
-		git=${git_solana_patch}
-		if [ -n "${git}" ]; then
-			if [ ! -d "$PATCH/.git" ]; then
-				git -C ${tool%/*} clone ${git}
+		if [ -z "${git}" ]; then
+			# install binaries
+			if [ -f "${installer}" ]; then
+				local cmd="${installer} init $TAG"
 			else
-				# find the patch config
-				local f=$(find_conf $PATCH)
-				
-				# update the patch repo
-				cd $PATCH
-				git fetch origin
-				git reset --hard origin/master
-				git clean -fd
-				cd $REPO
-				
-				# remove the patch config if it was missing before update
-				if [ -z "${f}" ]; then
-					f=$(find_conf $PATCH)
-					rm -fv ${f}
+				[ -n "${url}" ] || ${err_url}
+				get_pkg curl
+				local res
+				res=`curl -sSfL ${url//VERSION/$TAG} 2>&1` || error ${res}
+				sh -c "${res}"
+			fi
+			export PATH="$HOME/.local/share/solana/install/active_release/bin:$PATH"
+		else
+			# build from source
+			REPO=${tool%/*}/${repo}
+			
+			get_pkg curl git
+			if [ ! -f "$HOME/.cargo/env" ]; then
+				curl ${url_rust} -sSf | sh
+				source $HOME/.cargo/env
+				rustup component add rustfmt
+				rustup update
+				if is_macos; then
+					get_pkg protobuf
+				else
+					sudo apt update
+					sudo apt install libclang-dev libssl-dev libudev-dev pkg-config zlib1g-dev llvm clang cmake make libprotobuf-dev protobuf-compiler -y &>/dev/null
 				fi
 			fi
-		fi
-		local p=$PATCH/$TAG
-		if [ -d "${p}" ]; then
-			find -L ${p} -type f -name '*.rs' | while read f; do
-				local t=$REPO${f//${p}/}
-				mkdir -p ${t%/*}
-				cp -av ${f} ${t}
-			done
-		fi
-		if [ -f "${p}.sh" ]; then
-			info ${msg_patch_found//FILE/${p##*/}.sh}
-			source ${p}.sh
-			info ${msg_patch_applied}
+			
+			if [ ! -d "$REPO/.git" ]; then
+				git -C ${tool%/*} clone ${git} ${repo} --recurse-submodules
+				cd $REPO
+			else
+				cd $REPO
+				git fetch --all
+				git reset --hard origin/${branch}
+				git clean -fd
+			fi
+			export TAG=$TAG
+			git checkout ${tags}/$TAG
+			git submodule update --init --recursive
+			
+			# apply patches
+			find_conf(){ find -L $1 -maxdepth 1 -type f -name '*mostly*' ! -name '*~' | sort | head -n 1; }
+			PATCH=${tool%/*}/solana-patch
+			PATCH_BUILD=0
+			git=${git_solana_patch}
+			if [ -n "${git}" ]; then
+				if [ ! -d "$PATCH/.git" ]; then
+					git -C ${tool%/*} clone ${git}
+				else
+					# find the patch config
+					local f=$(find_conf $PATCH)
+					
+					# update the patch repo
+					cd $PATCH
+					git fetch origin
+					git reset --hard origin/master
+					git clean -fd
+					cd $REPO
+					
+					# remove the patch config if it was missing before update
+					if [ -z "${f}" ]; then
+						f=$(find_conf $PATCH)
+						rm -fv ${f}
+					fi
+				fi
+			fi
+			local p=$PATCH/$TAG
+			if [ -d "${p}" ]; then
+				find -L ${p} -type f -name '*.rs' | while read f; do
+					local t=$REPO${f//${p}/}
+					mkdir -p ${t%/*}
+					cp -av ${f} ${t}
+				done
+			fi
+			if [ -f "${p}.sh" ]; then
+				info ${msg_patch_found//FILE/${p##*/}.sh}
+				source ${p}.sh
+				info ${msg_patch_applied}
+			fi
+			
+			if [ "$PATCH_BUILD" != 1 ]; then
+				# build & make install
+				[ "${setup_cli_full}" == 1 ] || local arg='--no-build-dev-bins --no-build-deprecated-bins --no-build-platform-tools'
+				CI_COMMIT=$(git rev-parse HEAD) scripts/cargo-install-all.sh ${arg} $TARGET
+			fi
+			
+			# set new active_release
+			symlink $TARGET ${active} || info ${err_file_exists//FILE/${active}}
 		fi
 		
-		if [ "$PATCH_BUILD" != 1 ]; then
-			# build & make install
-			[ "${setup_cli_full}" == 1 ] || local arg='--no-build-dev-bins --no-build-deprecated-bins --no-build-platform-tools'
-			CI_COMMIT=$(git rev-parse HEAD) scripts/cargo-install-all.sh ${arg} $TARGET
-		fi
-		
-		# set new active_release
-		symlink $TARGET ${active} || info ${err_file_exists//FILE/${active}}
+		# update the systemd unit file with the new tag
+		${cmd:-echo no-init} && save_tag $TAG && set_bin && set_cmd && ok
 	fi
-	
-	# update the systemd unit file with the new tag
-	${cmd:-echo no-init} && save_tag $TAG && set_bin && set_cmd && ok
 	log "${msg_log_stop//TIME/$(elapsed $SECONDS)}"
 	
 	# resume watchdog
 	[ -n "${watchdog_lock}" ] && pid_unlock ${watchdog_lock}
 	
 	# restart when called from CLI while not staked
-	! is_staked && is_main && is_running && restart || :
+	if [ "${use_fd}" != 1 ]; then
+		local stake_rc=0
+		is_staked || stake_rc=$?
+		[ "${stake_rc}" -eq 1 ] && is_main && is_running && restart || :
+	fi
 	
 	unset PATCH PATCH_BUILD REPO TARGET
 	pid_unlock "${control_lock}"
+	return "${status}"
 }
 # END update
 
 # BEGIN firedancer
-fd_enabled(){ is_tag $TAG_FD; }
-fd_monitor(){
-	fd_enabled || error ${msg_pkg_disabled//PKG/fd}
-	if [ -f "${fdctl}" ]; then
-		${cmd_fd//CMD/monitor}
-	else
-		error ${err_pkg_missing}
-	fi
-}
-fd_update(){
-	# is_linux || { warn ${err_unsupported_os}; return; }
-	fd_enabled || error ${msg_pkg_disabled//PKG/fd}
-	
-	# ensure systemd is configured
-	[ -z "${systemd}" ] && error ${err_systemd}
-	local control_lock=${PIDFILE//NAME/validator-control}
-	pid_lock "${control_lock}" "${lock_timeout}"
-	
-	# ensure watchdog is paused
-	local watchdog_lock=${PIDFILE//NAME/watchdog}
-	pid_lock "${watchdog_lock}" "${lock_timeout}"
-	
-	# client: firedancer
-	local oTAG=$TAG_FD
-	local branch=master
-	local git=${git_firedancer}
-	[ -n "${git}" ] || error ${err_git_repo}
-	local repo=$(echo "${git##*/}" | sed 's/\.git//g')
-	
-	# TAG may be unset, read from systemd, or provided via CLI
-	if [ -z "${version}" ]; then
-		# no `version` CLI argument is provided, display the menu
-		local version; version=$(menu_version ${repo}) || { local status=$?; pid_unlock "${watchdog_lock}"; pid_unlock "${control_lock}"; return "${status}"; }
-		TAG_FD=$(make_tag $TAG_FD ${version})
-	else
-		# `version` is provided to replace `TAG_FD`, so drop it now
-		TAG_FD=$(make_tag '' ${version})
-	fi
-	
-	# set environment
-	TARGET=$HOME/.local/share/solana/fd/$TAG_FD
-	local parent=${TARGET%/*}
-	local active=${parent}/active_release # fd has its own active_release
-	info "TAG_FD=$TAG_FD"
-	
-	# check if it's already installed
-	if [ -s "$TARGET/bin/${fdctl##*/}" ]; then
-		local str=${err_pkg_installed//PKG/$TAG_FD}
-		if [ "${force}" == 1 ]; then
-			warn ${str} ${tip_forced}
-		else
-			# update the systemd unit file with the new tag
-			[ "$TAG_FD" == "$oTAG" ] || save_conf 'TAG_FD' "$TAG_FD"
-			
-			# set new active_release
-			symlink $TARGET ${active} || info ${err_file_exists//FILE/${active}}
-			
-			warn ${str} ${tip_force}
-			pid_unlock "${watchdog_lock}"
-			pid_unlock "${control_lock}"
-			return
-		fi
-	fi
-	
-	log "${msg_log_start//CLIENT/${client}}" && SECONDS=0
-	
-	# build from source
-	REPO=${tool%/*}/${repo}
-	get_pkg curl git
-	if [ ! -f "$HOME/.cargo/env" ]; then
-		curl ${url_rust} -sSf | sh
-		source $HOME/.cargo/env
-		rustup component add rustfmt
-		rustup update
-		if is_macos; then
-			pkg_get protobuf
-		else
-			sudo apt update
-			sudo apt install libclang-dev libssl-dev libudev-dev pkg-config zlib1g-dev llvm clang cmake make libprotobuf-dev protobuf-compiler -y &>/dev/null
-		fi
-	fi
-	
-	if [ ! -d "$REPO/.git" ]; then
-		git -C ${tool%/*} clone ${git} --recurse-submodules
-		cd $REPO
-	else
-		cd $REPO
-		git fetch --all
-		git reset --hard origin/${branch}
-		git clean -fd
-		
-		# git clean doesn't work as expected, ./build must be cleaned
-		rm -rf ./build
-	fi
-	
-	export TAG_FD=$TAG_FD
-	git checkout $TAG_FD
-	git submodule update
-	./deps.sh
-	make -j fdctl solana
-	
-	# make install
-	mkdir -p $TARGET
-	cp -au $REPO/build/native/gcc/bin $TARGET
-	
-	# set new active_release
-	symlink $TARGET ${active} || info ${err_file_exists//FILE/${active}}
-	
-	# update the systemd unit file with the new tag
-	save_conf 'TAG_FD' "$TAG_FD" && set_bin && set_cmd && ok
-	log "${msg_log_stop//TIME/$(elapsed $SECONDS)}"
-	
-	# resume watchdog
-	[ -n "${watchdog_lock}" ] && pid_unlock ${watchdog_lock}
-	
-	# restart when called from CLI while not staked
-	! is_staked && is_main && is_running && restart || :
-	
-	unset REPO TARGET
-	pid_unlock "${control_lock}"
+fd_enabled(){ [ -n "${TAG_FD}" ]; }
+
+# read explicit UDP listeners from the template before applying UFW rules
+fd_udp_ports(){
+	awk '
+		BEGIN {
+			want["gossip.port"] = want["tiles.quic.regular_transaction_listen_port"] = 1
+			want["tiles.quic.quic_transaction_listen_port"] = want["tiles.shred.shred_listen_port"] = 1
+			want["tiles.repair.repair_client_listen_port"] = want["tiles.repair.repair_serve_listen_port"] = 1
+		}
+		{ sub(/#.*/, ""); gsub(/[[:space:]]/, "") }
+		/^\[.*\]$/ { section = substr($0, 2, length($0)-2); next }
+		/=/ {
+			split($0, pair, "="); key = section "." pair[1]
+			if (key == "tiles.rserve.repair_serve_listen_port") key = "tiles.repair.repair_serve_listen_port"
+				if (key == "tiles.repair.repair_intake_listen_port") key = "tiles.repair.repair_client_listen_port"
+			if (key in want || key == "development.votor.quic_server_listen_port") {
+				if (seen[key]++ || pair[2] !~ /^[0-9]+$/ || pair[2]+0 < 1 || pair[2]+0 > 65535) exit 1
+				print pair[2]
+			}
+		}
+		END { for (key in want) if (!seen[key]) exit 1 }
+	' "${fd_conf}"
 }
 
-# echo $(fd_sanitize $(<fd.log)); exit
-fd_sanitize(){
-	if [[ "${*}" == *'fdctl'* ]]; then
-		echo ${*} | grep fdctl | cut -d ')' -f 2 | cut -d ':' -f 2 | tr -d \` | awk '{$1=$1};1'
-	else
-		echo ${*}
-	fi
+fd_mem(){
+	fd_enabled || error "${msg_pkg_disabled//PKG/fd}"
+	[ -x "${fd_bin}" ] || error "${err_file_read//FILE/${fd_bin}}"
+	local opt
+	for opt in "$@"; do
+		case "${opt}" in --sort|--json) ;; *) error "${err_opt_unknown//OPT/${opt}}";; esac
+	done
+	"${fd_bin}" mem "$@" --config "${fd_conf}"
 }
+
+fd_monitor(){
+	fd_enabled || error "${msg_pkg_disabled//PKG/fd}"
+	[ -x "${fd_bin}" ] || error "${err_file_read//FILE/${fd_bin}}"
+	${cmd_sudo} "${fd_bin}" monitor --config "${fd_conf}"
+}
+
+# stage the validated binary before activating the release
+fd_install_release()(
+	local tag=$1 git=$2 repo=$3 parent=$HOME/.local/share/solana/fd
+	local source_tag=${tag%-firebam}
+	local target=${parent}/${tag} active=${parent}/active_release previous= stage
+	mkdir -p "${parent}" || exit 1
+	stage=$(mktemp -d "${parent}/.install.XXXXXXXX") || exit 1
+	trap 'rm -rf -- "${stage}"' EXIT
+	if [ -L "${active}" ]; then
+		previous=$(readlink "${active}") || exit 1
+	elif [ -e "${active}" ]; then
+		error "${err_fd_active_symlink//PATH/${active}}"
+	fi
+	[ ! -L "${target}" ] && [ ! -L "${target}/bin" ] || error "${err_fd_release_symlink//PATH/${target}}"
+	
+	if [ "${force}" == 1 ] || ! "${target}/bin/firedancer" version >/dev/null 2>&1; then
+		local built
+		get_pkg curl git || exit 1
+		if [ -e "${repo}/.git" ]; then
+			git -C "${repo}" fetch "${git}" "refs/tags/${source_tag}:refs/tags/${source_tag}" || exit 1
+		else
+			git clone --branch "${source_tag}" -- "${git}" "${repo}" || exit 1
+		fi
+		
+		cd "${repo}" || exit 1
+		git diff --quiet HEAD -- || error "${err_fd_dirty//TAG/${tag}}"
+		git checkout --detach "refs/tags/${source_tag}" || exit 1
+		git submodule update --init --recursive || exit 1
+		./deps.sh || exit 1
+		make -j"${fd_build_jobs:-16}" firedancer || exit 1
+		built=build/firedancer
+		[ -x "${built}" ] || built=build/native/gcc/bin/firedancer
+		mkdir "${stage}/bin" && install -m 755 "${built}" "${stage}/bin/firedancer" || exit 1
+		"${stage}/bin/firedancer" version || exit 1
+		mkdir -p "${target}/bin" && mv -Tf "${stage}/bin/firedancer" "${target}/bin/firedancer" || exit 1
+	fi
+	grep -Eq '^#?TAG_FD[[:space:]]*=' "${CFGFILE}" || error "${err_fd_config_tag//FILE/${CFGFILE}}"
+	ln -s "${target}" "${stage}/active" && mv -Tf "${stage}/active" "${active}" || exit 1
+	if ! (save_conf TAG_FD "${tag}"); then
+		if [ -n "${previous}" ]; then
+			ln -s "${previous}" "${stage}/previous" && mv -Tf "${stage}/previous" "${active}" || error "${err_fd_restore//PATH/${active}}"
+		else
+			unlink "${active}" || exit 1
+		fi
+		exit 1
+	fi
+)
 # END firedancer
 
 # BEGIN rakurai
@@ -2498,7 +2608,9 @@ update_relayer(){
 	log "${msg_log_stop//TIME/$(elapsed $SECONDS)}"
 	
 	# restart when called from CLI while not staked
-	! is_staked && is_main && relayer_running && restart_relayer || :
+	local stake_rc=0
+	is_staked || stake_rc=$?
+	[ "${stake_rc}" -eq 1 ] && is_main && relayer_running && restart_relayer || :
 	
 	unset REPO TARGET
 	pid_unlock "${relayer_lock}"
@@ -2508,7 +2620,7 @@ update_relayer(){
 # BEGIN doublezero
 dz_enabled(){ [ "${dz_enabled}" == 1 ]; }
 dz_init(){
-	is_staked || error ${err_unstaked}
+	is_staked || { [ "$?" -eq 1 ] || error "${err_state_unknown}"; error ${err_unstaked}; }
 	
 	local opt="-u ${moniker} -k ${staked}"
 	local pubkey=$(pubkey ${staked})
@@ -2745,6 +2857,8 @@ setup(){
 		info ${msg_pkg_configured//PKG/sshd}
 	fi
 	if [ "${setup_ufw}" == 1 ]; then
+		local fd_ports
+		if fd_enabled; then fd_ports=$(fd_udp_ports) || error "${err_fd_ports//FILE/${fd_conf}}"; fi
 		get_pkg ufw
 		
 		# cleanup
@@ -2754,15 +2868,13 @@ setup(){
 		# apply custom iptables rules that are processed before the main rules
 		local f=/etc/ufw/before.rules
 		local src=${f} res
-		if [ "${setup_ufw_before}" == 1 ]; then
+		if [ "${setup_ufw_before}" == 1 ] && ! fd_enabled; then
 			if jito_enabled; then
 				if relayer_required; then
 					src+='.jito-relayer'
 				else
 					src+='.jito-solana'
 				fi
-			elif fd_enabled; then
-				: # firedancer not compatible with iptables (ufw)
 			else
 				src+='.agave'
 			fi
@@ -2786,62 +2898,63 @@ setup(){
 			yes | sudo ufw delete ${any//allow/limit}
 		fi
 		
-		# allow solana_rpc
-		local any="allow ${rpc_port}/tcp"
-		if [ -z "${setup_ufw_rpc}" ]; then
-			sudo ufw ${any} comment 'solana_rpc'
-		else
-			local ips=(`echo ${setup_ufw_rpc} | tr ',' "\n"`) ip
-			for ip in "${ips[@]}"; do
-				is_ip ${ip} || is_cidr ${ip} || continue
-				sudo ufw allow from ${ip} to any port ${rpc_port} proto tcp comment 'solana_rpc'
+		if fd_enabled; then
+			local port
+			for port in ${fd_ports}; do
+				sudo ufw allow "${port}/udp" comment 'solana_fd' || return $?
 			done
-			yes | sudo ufw delete ${any}
-			yes | sudo ufw delete ${any//allow/limit}
-		fi
-		
-		# allow solana_ws
-		local ws_port=$((${rpc_port}+1))
-		local any="allow ${ws_port}/tcp"
-		if [ -z "${setup_ufw_ws}" ]; then
-			sudo ufw ${any} comment 'solana_ws'
 		else
-			local ips=(`echo ${setup_ufw_ws} | tr ',' "\n"`) ip
-			for ip in "${ips[@]}"; do
-				is_ip ${ip} || is_cidr ${ip} || continue
-				sudo ufw allow from ${ip} to any port ${ws_port} proto tcp comment 'solana_ws'
-			done
-			yes | sudo ufw delete ${any}
-			yes | sudo ufw delete ${any//allow/limit}
-		fi
-		
-		# allow solana_gossip
-		if is_port "${gossip_port}"; then
-			sudo ufw allow ${gossip_port}/udp comment 'solana_gossip'
-		fi
-		
-		# allow solana_dynamic
-		if [[ "${dynamic_port_range}" =~ ^([0-9]{1,5})-([0-9]{1,5})$ ]]; then
-			local min=${BASH_REMATCH[1]}
-			local max=${BASH_REMATCH[2]}
-			is_port "${min}" && is_port "${max}" && (($min <= $max)) || error ${err_port//PORT/dynamic_port_range}
-			sudo ufw allow ${min}:${max}/udp comment 'solana_dynamic'
+			# allow solana_rpc
+			local any="allow ${rpc_port}/tcp"
+			if [ -z "${setup_ufw_rpc}" ]; then
+				sudo ufw ${any} comment 'solana_rpc'
+			else
+				local ips=(`echo ${setup_ufw_rpc} | tr ',' "\n"`) ip
+				for ip in "${ips[@]}"; do
+					is_ip ${ip} || is_cidr ${ip} || continue
+					sudo ufw allow from ${ip} to any port ${rpc_port} proto tcp comment 'solana_rpc'
+				done
+				yes | sudo ufw delete ${any}
+				yes | sudo ufw delete ${any//allow/limit}
+			fi
+			
+			# allow solana_ws
+			local ws_port=$((${rpc_port}+1))
+			local any="allow ${ws_port}/tcp"
+			if [ -z "${setup_ufw_ws}" ]; then
+				sudo ufw ${any} comment 'solana_ws'
+			else
+				local ips=(`echo ${setup_ufw_ws} | tr ',' "\n"`) ip
+				for ip in "${ips[@]}"; do
+					is_ip ${ip} || is_cidr ${ip} || continue
+					sudo ufw allow from ${ip} to any port ${ws_port} proto tcp comment 'solana_ws'
+				done
+				yes | sudo ufw delete ${any}
+				yes | sudo ufw delete ${any//allow/limit}
+			fi
+			
+			# allow solana_gossip
+			if is_port "${gossip_port}"; then
+				sudo ufw allow ${gossip_port}/udp comment 'solana_gossip'
+			fi
+			
+			# allow solana_dynamic
+			if [[ "${dynamic_port_range}" =~ ^([0-9]{1,5})-([0-9]{1,5})$ ]]; then
+				local min=${BASH_REMATCH[1]}
+				local max=${BASH_REMATCH[2]}
+				is_port "${min}" && is_port "${max}" && (($min <= $max)) || error ${err_port//PORT/dynamic_port_range}
+				sudo ufw allow ${min}:${max}/udp comment 'solana_dynamic'
+			fi
 		fi
 		
 		# allow jito-relayer
 		# relayer 11226/tcp (grpc_bind_port) to run on a separate host
 		# relayer 11228:11229/udp (tpu_quic_port:tpu_quic_forward_port)
 		local tpu_quic="allow 11228:11229/udp"
-		if relayer_required; then
+		if ! fd_enabled && relayer_required; then
 			sudo ufw ${tpu_quic} comment 'solana_tpu_quic'
 		else
 			yes | sudo ufw delete ${tpu_quic}
-		fi
-		
-		# allow firedancer
-		if fd_enabled; then
-			sudo ufw allow 8001/udp      comment 'solana_fd_gossip'
-			sudo ufw allow 8900:9000/udp comment 'solana_fd_dynamic'
 		fi
 		
 		# allow doublezero
@@ -3394,15 +3507,18 @@ ssh_opts=(
 	-o StrictHostKeyChecking=no
 	-o UserKnownHostsFile=/dev/null
 )
+
 ssh_control_path(){
 	local user=$1 host=$2 port=$3
 	printf "/tmp/ssh-control-$USER/%s@%s:%s" "${user}" "${host}" "${port}"
 }
+
 ssh_check(){
 	local user=$1 host=$2 port=$3
 	local path=$(ssh_control_path "${user}" "${host}" "${port}")
 	${sudo} ssh -O check -o ControlPath="${path}" -p "${port}" "${user}@${host}" >/dev/null 2>&1
 }
+
 ssh_start(){
 	local user=$1 host=$2 port=$3
 	local path=$(ssh_control_path "${user}" "${host}" "${port}")
@@ -3412,6 +3528,7 @@ ssh_start(){
 	${sudo} rm -f "${path}"
 	${sudo} ssh -M -N -f "${ssh_opts[@]}" -o ControlPath="${path}" -p "${port}" "${user}@${host}" >/dev/null 2>&1
 }
+
 ssh_open(){
 	local user=$1 host=$2 port=$3
 	local target="${user}@${host}"
@@ -3450,6 +3567,7 @@ ssh_open(){
 	
 	log "SSH master opened: ${target}:${port}"
 }
+
 ssh_close() {
 	local user=$1 host=$2 port=$3
 	local path=$(ssh_control_path "${user}" "${host}" "${port}")
@@ -3472,6 +3590,7 @@ ssh_close() {
 	# always remove local socket after close attempt
 	${sudo} rm -f "${path}" 2>/dev/null || true
 }
+
 ssh_(){
 	local user=$1 host=$2 port=$3; shift 3
 	local path=$(ssh_control_path "${user}" "${host}" "${port}")
@@ -3479,6 +3598,7 @@ ssh_(){
 	ssh_open "${user}" "${host}" "${port}" || return 1
 	timeout 20s ${sudo} ssh "${ssh_opts[@]}" -o ControlPath="${path}" -p "${ssh_port}" "${target}" "$@" 2>&1
 }
+
 scp_(){
 	local user=$1 host=$2 port=$3 src=$4 dest=$5
 	local path=$(ssh_control_path "${user}" "${host}" "${port}")
@@ -3486,10 +3606,51 @@ scp_(){
 	ssh_open "${user}" "${host}" "${port}" || return 1
 	timeout 20s ${sudo} scp -p "${ssh_opts[@]}" -o ControlPath="${path}" -P "${port}" "${src}" "${target}:${dest}" 2>&1
 }
-get_vote_history(){
-	local pubkey=$(pubkey ${staked})
-	echo "${ledger}/vote_history-${pubkey}.bin"
+
+get_vote_history_dir(){
+	if ! fd_enabled; then printf '%s\n' "${ledger}"; return; fi
+	# by default Firedancer resolves paths.vote_history to paths.base
+	awk -v user="$USER" '
+		BEGIN { name="fd1"; base="/home/{user}/.firedancer/{name}" }
+		/^[[:space:]]*\[/ { section=$0; sub(/#.*/, "", section); gsub(/[[:space:]]/, "", section); next }
+		{
+			key=$0; sub(/=.*/, "", key); gsub(/[[:space:]]/, "", key)
+			if ((section=="" && (key=="name" || key=="user")) ||
+			    (section=="[paths]" && (key=="base" || key=="vote_history"))) {
+				value=$0; sub(/^[^=]*=[[:space:]]*/, "", value)
+				if (value !~ /^"[^"\\]*"[[:space:]]*(#.*)?$/) { invalid=1; exit }
+				sub(/^"/, "", value); sub(/".*$/, "", value)
+				if (key=="user") user=value
+				if (key=="name") name=value
+				if (key=="base" && value!="") base=value
+				if (key=="vote_history") history=value
+			}
+		}
+		END {
+			dir=(history!="" ? history : base)
+			if (invalid || dir !~ /^\//) exit 1
+			gsub(/{user}/, user, dir); gsub(/{name}/, name, dir); print dir
+		}
+	' "${fd_conf}"
 }
+
+get_vote_history_file(){
+	local dir pubkey
+	dir=$(get_vote_history_dir) && pubkey=$(pubkey "${staked}") && [ -n "${pubkey}" ] || return 1
+	printf '%s/vote_history-%s.bin\n' "${dir%/}" "${pubkey}"
+}
+
+set_vote_identity(){
+	local key=$1 args=()
+	if fd_enabled; then
+		[ -z "$2" ] || args+=(--vote-history-file "$2")
+		${cmd_sudo} "${fd_bin}" set-identity "${key}" "${args[@]}" --config "${fd_conf}"
+	else
+		[ "$3" != takeover ] || args+=(--do-not-require-vote-history)
+		${cmd_user} ${env_keep} ${validator} -l "${ledger}" set-identity "${key}" "${args[@]}"
+	fi
+}
+
 txvote(){
 	is_dryrun || is_linux || { warn ${err_unsupported_os}; return; }
 	local watchdog_lock=${PIDFILE//NAME/watchdog}
@@ -3500,7 +3661,7 @@ txvote(){
 	[ -s "${staked}" ]     || error ${err_file_read//FILE/${staked}}
 	[ -s "${unstaked}" ]   || error ${err_file_read//FILE/${unstaked}}
 	
-	is_staked || error ${err_transitioned}
+	is_staked || { [ "$?" -eq 1 ] || error "${err_state_unknown}"; error ${err_transitioned}; }
 	
 	# check if the remote unstaked validator is healthy
 	local host=${ssh_host}
@@ -3521,16 +3682,11 @@ txvote(){
 	fi
 	
 	# check if the vote history exists
-	local f=$(get_vote_history)
+	local f; f=$(get_vote_history_file) || error "${err_vote_history_path}"
 	[ -s "${f}" ] || error ${err_file_missing//FILE/${f}}
 	
 	# make up commands
-	if fd_enabled && [ -f "${fdctl}" ]; then # firedancer
-		local cmd_id="${cmd_fd//CMD/set-identity ${unstaked}} --force"
-		# [ "${force}" == 1 ] && cmd_id+=' --force'
-	else
-		local cmd_id="${cmd_user} ${env_keep} ${validator} -l ${ledger} set-identity ${unstaked}"
-	fi
+	local cmd_id=(set_vote_identity "${unstaked}")
 	[ "${unstaked%/*}" == "${keypair%/*}" ] && local unstaked=${unstaked##*/} # make it relative
 	local cmd_ln="${sudo} ln -sfv ${unstaked} ${keypair}"
 	local args=()
@@ -3546,26 +3702,31 @@ txvote(){
 	# this reason, FS trim should also be disabled for a quick catch-up
 	${sudo} touch ${trimmed}
 	
-	# the first SCP is a transport preflight before releasing the staked identity;
-	# the second one transfers the final consensus state after voting has stopped
-	local res str ledger remote part status=0
+	# check transport before releasing the staked identity
+	# publish the final transfer only after voting stops and the upload succeeds
+	local res str remote_dir remote publish prev_backup status=0
 	[ -z "${now}" ] && info ${msg_restart_window}
-	wait4r ${min_idle_time} && log "${msg_log_start//CLIENT/${client}}${tip}" && local started=`date +%s` \
-	&& { SECONDS=0; res=`ssh_ "${ssh_user}" "${host}" "${ssh_port}" "${ssh_tool}" export ledger` || status=1; } && [ ${status} -eq 0 ] \
-	&& { ledger=${res}; str=${msg_state_initialized//PATH/${ledger}}; str=${str//HOST/${host}}; log "${str//TIME/$(elapsed $SECONDS)}"; } \
-	&& { remote=${ledger}/${f##*/}; part=${remote}.part; } \
-	&& { SECONDS=0; res=`scp_ "${ssh_user}" "${host}" "${ssh_port}" "${f}" "${part}"` || status=1; log "${res}"; } && [ ${status} -eq 0 ] \
-	&& { str=${msg_state_transferred//FILE/${part##*/}}; str=${str//REMOTE/${host}:${part%/*}}; log "${str//TIME/$(elapsed $SECONDS)}"; } \
+	wait4r ${min_idle_time} || { local rc=$?; pid_unlock "${watchdog_lock}"; return "${rc}"; }
+	remote_dir=$(ssh_ "${ssh_user}" "${host}" "${ssh_port}" "${ssh_tool}" export vote_history_dir) || error "${err_peer_vote_history}"
+	[[ "${remote_dir}" == /* && "${remote_dir}" != *$'\n'* ]] || error "${err_peer_vote_history_path}"
+	remote=${remote_dir%/}/${f##*/}
+	printf -v publish 'mv -f -- %q %q' "${remote}.part" "${remote}.new"
+	if fd_enabled && [ -e "${f}.bak" ]; then prev_backup=$(ls -di "${f}.bak") || return 1; fi
+	log "${msg_log_start//CLIENT/${client}}${tip}" && local started=`date +%s` \
+	&& { SECONDS=0; res=`scp_ "${ssh_user}" "${host}" "${ssh_port}" "${f}" "${remote}.part"` || status=1; log "${res}"; } && [ ${status} -eq 0 ] \
+	&& { str=${msg_state_transferred//FILE/${remote##*/}.part}; str=${str//REMOTE/${host}:${remote_dir}}; log "${str//TIME/$(elapsed $SECONDS)}"; } \
 	&& { res=`${cmd_ln} 2>&1` || status=1; log "${res}"; } && [ ${status} -eq 0 ] \
-	&& { res=`${cmd_id} 2>&1` || status=1; log "$(fd_sanitize ${res})"; } && [ ${status} -eq 0 ] \
-	&& { SECONDS=0; res=`scp_ "${ssh_user}" "${host}" "${ssh_port}" "${f}" "${part}"` || status=1; log "${res}"; } && [ ${status} -eq 0 ] \
-	&& { str=${msg_state_transferred//FILE/${part##*/}}; str=${str//REMOTE/${host}:${part%/*}}; log "${str//TIME/$(elapsed $SECONDS)}"; } \
+	&& { res=$("${cmd_id[@]}" 2>&1) || status=1; log "${res}"; } && [ ${status} -eq 0 ] \
+	&& { if fd_enabled && [ ! -s "${f}" ]; then [ -s "${f}.bak" ] && [ "$(ls -di "${f}.bak")" != "${prev_backup}" ] || error "${err_vote_history_final}"; f=${f}.bak; fi; } \
+	&& { SECONDS=0; res=`scp_ "${ssh_user}" "${host}" "${ssh_port}" "${f}" "${remote}.part"` || status=1; log "${res}"; } && [ ${status} -eq 0 ] \
+	&& { res=$(ssh_ "${ssh_user}" "${host}" "${ssh_port}" "${publish}") || status=1; log "${res}"; } && [ ${status} -eq 0 ] \
+	&& { str=${msg_state_transferred//FILE/${remote##*/}.new}; str=${str//REMOTE/${host}:${remote_dir}}; log "${str//TIME/$(elapsed $SECONDS)}"; } \
 	&& { SECONDS=0; res=`ssh_ "${ssh_user}" "${host}" "${ssh_port}" "${ssh_tool}" rxvote "${args[@]}"` || status=1; \
 		log "${res} by ${host} in $(elapsed $SECONDS)"; }
 	
 	local elapsed=$(($(date +%s)-$started))
-	local err=$(fd_sanitize $(echo "${res}" | grep -E -i 'err|failed'))
-	log "${msg_log_stop//TIME/$(elapsed $elapsed)}" && [ ${status} -eq 0 ] && ok || error ${err}
+	local err=$(echo "${res}" | grep -Ei 'err|failed')
+	log "${msg_log_stop//TIME/$(elapsed $elapsed)}" && [ ${status} -eq 0 ] && ok || error "${err:-${res}}"
 	pid_unlock "${watchdog_lock}"
 }
 
@@ -3573,20 +3734,18 @@ rxvote(){
 	is_dryrun || is_linux || { warn ${err_unsupported_os}; return; }
 	local watchdog_lock=${PIDFILE//NAME/watchdog}
 	pid_lock "${watchdog_lock}" "${lock_timeout}"
+	local stake_rc=0
+	is_staked || stake_rc=$?
+	case "${stake_rc}" in 0) error "${err_transitioned}";; 2) error "${err_state_unknown}";; esac
 	# ssh_host is not required to start voting
 	[ -n "${auth_voter}" ] || error ${err_auth_voter}
 	[ -s "${auth_voter}" ] || error ${err_file_read//FILE/${auth_voter}}
 	[ -s "${staked}" ]     || error ${err_file_read//FILE/${staked}}
 	
 	# make up commands
-	local f=$(get_vote_history)
-	local cmd_rm="${cmd_sudo} rm -fv ${f}"
-	if fd_enabled && [ -f "${fdctl}" ]; then # firedancer
-		local cmd_id="${cmd_fd//CMD/set-identity ${staked}} --force"
-		# [ "${force}" == 1 ] && cmd_id+=' --force'
-	else
-		local cmd_id="${cmd_user} ${env_keep} ${validator} -l ${ledger} set-identity ${staked}"
-	fi
+	local f; f=$(get_vote_history_file) || error "${err_vote_history_path}"
+	local cmd_rm=(${cmd_sudo} rm -fv "${f}")
+	local cmd_id=(set_vote_identity "${staked}")
 	[ "${staked%/*}" == "${keypair%/*}" ] && local staked=${staked##*/} # make it relative
 	local cmd_ln="${sudo} ln -sfv ${staked} ${keypair}"
 	if is_dryrun; then
@@ -3622,25 +3781,28 @@ rxvote(){
 			pid_unlock "${watchdog_lock}"
 			return 2
 		fi
-		fd_enabled || cmd_id+=' --do-not-require-vote-history'
+		cmd_id+=('' takeover)
+		if fd_enabled; then cmd_rm=(:); fi
 	else
 		# normal handoff: require recent vote history
-		# prefer .part and promote it before switching identity;
+		# promote completed history before switching identity
 		# otherwise accept a fresh .bin for retries
-		cmd_rm=':'
-		if [ -s "${f}.part" ]; then
-			cmd_rm="${cmd_sudo} mv -fv ${f}.part ${f}"
-			f=${f}.part
+		[ ! -e "${f}.part" ] || error "${err_vote_history_partial//FILE/${f}.part}"
+		cmd_id+=("${f}")
+		cmd_rm=(:)
+		if [ -e "${f}.new" ]; then
+			cmd_rm=(${cmd_sudo} mv -fv "${f}.new" "${f}")
+			f=${f}.new
 		fi
 		[ -s "${f}" ] || error ${err_file_missing//FILE/${f}} ${tip_force}
-		local mtime=`${cmd_mtime} ${f}`
+		local mtime=$(${cmd_mtime} "${f}")
 		local mdiff=$(($(date +%s)-$mtime))
 		if (( $mdiff > $state_ttl_seconds )); then
 			str=${msg_file_outdated//FILE/${f##*/}}
 			str=${str//TIME/$(elapsed $mdiff)}
 			error ${str//TTL/${state_ttl_seconds}} ${tip_force}
 		fi
-		is_dryrun || sudo chown "$USER:" ${f}
+		is_dryrun || sudo chown "$USER:" "${f}"
 		str=${msg_file_modified//FILE/${f##*/}}
 		str=${str//TIME/$(elapsed $mdiff)}
 		str=${str//TTL/${state_ttl_seconds}}
@@ -3654,11 +3816,11 @@ rxvote(){
 	local res status=0
 	log "${msg_log_start//CLIENT/${client}}${tip}" && SECONDS=0 \
 	&& { if [ -n "${str}" ]; then log "${str}"; fi; } \
-	&& { res=`${cmd_rm} 2>&1` || status=1; log "${res}"; } && [ ${status} -eq 0 ] \
-	&& { res=`${cmd_id} 2>&1` || status=1; log "$(fd_sanitize ${res})"; } && [ ${status} -eq 0 ] \
+	&& { res=$("${cmd_rm[@]}" 2>&1) || status=1; log "${res}"; } && [ ${status} -eq 0 ] \
+	&& { res=$("${cmd_id[@]}" 2>&1) || status=1; log "${res}"; } && [ ${status} -eq 0 ] \
 	&& { res=`${cmd_ln} 2>&1` || status=1; log "${res}"; }
-	local err=$(fd_sanitize $(echo "${res}" | grep -E -i 'err|failed'))
-	log "${msg_log_stop//TIME/$(elapsed $SECONDS)}" && [ ${status} -eq 0 ] && ok || error ${err}
+	local err=$(echo "${res}" | grep -Ei 'err|failed')
+	log "${msg_log_stop//TIME/$(elapsed $SECONDS)}" && [ ${status} -eq 0 ] && ok || error "${err:-${res}}"
 	pid_unlock "${watchdog_lock}"
 }
 
@@ -3673,12 +3835,7 @@ vote_off(){
 	[ -s "${unstaked}" ]   || error ${err_file_read//FILE/${unstaked}}
 	
 	# make up commands
-	if fd_enabled && [ -f "${fdctl}" ]; then # firedancer
-		local cmd_id="${cmd_fd//CMD/set-identity ${unstaked}} --force"
-		# [ "${force}" == 1 ] && cmd_id+=' --force'
-	else
-		local cmd_id="${cmd_user} ${env_keep} ${validator} -l ${ledger} set-identity ${unstaked}"
-	fi
+	local cmd_id=(set_vote_identity "${unstaked}")
 	[ "${unstaked%/*}" == "${keypair%/*}" ] && local unstaked=${unstaked##*/} # make it relative
 	local cmd_ln="${sudo} ln -sfv ${unstaked} ${keypair}"
 	if is_dryrun; then
@@ -3695,9 +3852,9 @@ vote_off(){
 	local res status=0
 	log "${msg_log_start//CLIENT/${client}}${tip}" && SECONDS=0 \
 	&& { res=`${cmd_ln} 2>&1` || status=1; log "${res}"; } && [ ${status} -eq 0 ] \
-	&& { res=`${cmd_id} 2>&1` || status=1; log "$(fd_sanitize ${res})"; }
-	local err=$(fd_sanitize $(echo "${res}" | grep -E -i 'err|failed'))
-	log "${msg_log_stop//TIME/$(elapsed $SECONDS)}" && [ ${status} -eq 0 ] && ok || error ${err}
+	&& { res=$("${cmd_id[@]}" 2>&1) || status=1; log "${res}"; }
+	local err=$(echo "${res}" | grep -Ei 'err|failed')
+	log "${msg_log_stop//TIME/$(elapsed $SECONDS)}" && [ ${status} -eq 0 ] && ok || error "${err:-${res}}"
 	pid_unlock "${watchdog_lock}"
 }
 
@@ -3749,7 +3906,6 @@ watchdog(){
 	# do some error checking first
 	[ -n "${auth_voter}" ] || error ${err_auth_voter}
 	[ -s "${auth_voter}" ] || error ${err_file_read//FILE/${auth_voter}}
-	[ -s "${staked}" ]     || error ${err_file_read//FILE/${staked}}
 	[ -s "${unstaked}" ]   || error ${err_file_read//FILE/${unstaked}}
 	
 	# set SMS settings
@@ -3810,7 +3966,10 @@ watchdog(){
 	# determine if we're running the staked validator to play out the
 	# self-detected scenarios for a co-hosted validator, otherwise the
 	# remotely-detected scenarios will be played out by the remote one
-	local data=("staked=$(is_staked && echo 'Y' || echo 'N')")
+	local stake_rc=0 role
+	is_staked || stake_rc=$?
+	case "${stake_rc}" in 0) role=Y;; 1) role=N;; *) role="?";; esac
+	local data=("staked=${role}")
 	
 	# Part 1: collect diagnostic data (for scenarios other than 2a,2b)
 	if [ ! -f "${wd_boot}" ]; then
@@ -3832,7 +3991,7 @@ watchdog(){
 			data+=("wan=${wanip}")
 			
 			# determine if the remote unstaked validator is healthy
-			if is_staked && [ -n "${ssh_host}" ]; then
+			if [ "${role}" = Y ] && [ -n "${ssh_host}" ]; then
 				unset LOG
 				local bindip=N
 				local res=$(json_rpc ${ssh_host} 'getHealth')
@@ -3859,7 +4018,7 @@ watchdog(){
 				data+=("delinq=${delinquent}")
 				data+=("vote=${last_vote}")
 			fi
-		elif [ "${ready}" != D ]; then # invoked by main::validator on restart
+		elif [ "${role}" != "?" ] && [ "${ready}" != D ]; then # invoked by main::validator on restart
 			local restart=Y
 			if [ -f "${wd_start}" ]; then
 				# 20240512: fixed an unattended restart bug (any -> attended-only)
@@ -3879,7 +4038,14 @@ watchdog(){
 	is_dryrun && data+=('dryrun=Y')
 	info $(implode , "${data[@]}") "($(elapsed $SECONDS))"
 	
+	if [ "${role}" = "?" ]; then
+		unset LOG SMS
+		pid_unlock "${watchdog_lock}"
+		return 0
+	fi
+	
 	cleanup(){
+		fd_enabled && return 0 # pending cleanup paths belong to Agave
 		[ -s "${cleanup}" ] || return 0
 		SECONDS=0
 		sudo rm -rf $(<${cleanup})
@@ -3968,7 +4134,8 @@ watchdog(){
 	local E_RESTART=restart
 	set_event(){
 		local event_=$1
-		local stake_=$(is_staked && echo 'staked' || echo 'unstaked')
+		local stake_=unstaked
+		[ "${role}" = Y ] && stake_=staked
 		if [ "${stake}" != "${stake_}" ] || [ "${event}" != "${event_}" ]; then
 			# either `stake` or `event` changed, so reset `times` counter
 			stake=${stake_}
@@ -3980,7 +4147,7 @@ watchdog(){
 	}
 	
 	is_ok(){ [ ${status} -eq 0 ]; }
-	if [ "${ready}" == Y ] && is_staked; then
+	if [ "${ready}" == Y ] && [ "${role}" = Y ]; then
 		# 2. SELF-DETECTED
 		failed=N
 		tip_seen=${tip_seen//LIMIT/${failures}}
@@ -4091,7 +4258,7 @@ watchdog(){
 				warn ${err_rpc_health//PUBKEY/${alias}}
 			fi
 		fi
-	elif [ "${ready}" == Y ]; then
+	elif [ "${ready}" == Y ] && [ "${role}" = N ]; then
 		# 3. REMOTELY-DETECTED
 		failed=N
 		failures=$(($failures+$failures_offset))
@@ -4265,151 +4432,159 @@ validator(){
 	
 	is_virt || info ${msg_vm_false}
 	
-	# mount filesystems that are not yet mounted
-	info ${msg_mount}
-	local d
-	for d in "${dirs[@]}"; do remount "${!d}"; done
-	
-	# set permissions for dirs located in /mnt/*
-	for d in "${dirs[@]}"; do
-		[[ "${!d}" == /mnt/* ]] && printf '%s\n' "${!d}"
-	done | cut -d/ -f1-3 | sort -u | xargs -r -d '\n' sudo chown -R "$USER:" --
-	
-	# ensure the log directory exists
-	mklog ${log}
-	
-	# play 2a,2b failover scenarios
-	local watchdog_lock=${PIDFILE//NAME/watchdog}
-	pid_lock "${watchdog_lock}" "${lock_timeout}" && watchdog
-	
-	# tune system performance
-	sys_tuner
-	[ "${cpu_gov}" != 'disabled' ] && cpu_tuner ${cpu_gov}
-	
-	# jito-relayer
-	# check if relayer is enabled and required by the systemd unit file
-	if [ -f "${relayer}" ] && relayer_required; then
-		# do not restart if running already, as it can cause connection
-		# issues with currenlty connected remote validators
-		${cmd_relayer_status} &>/dev/null && local status=1
-		[ "${status}" != 1 ] && restart_relayer
-	fi
-	
-	# add args from CLI: flags, options, jito, rakurai
-	local args=()
-	
-	# agave
-	if [ -n "${bind_address}" ]; then
-		if [ "${bind_address}" == 'auto' ]; then
-			# get the external IP address
-			bind_address=$(get_wanip) || error ${err_wanip}
+	if fd_enabled; then
+		[ -x "${fd_bin}" ] || error "${err_file_read//FILE/${fd_bin}}"
+		[ -s "${fd_conf}" ] || error "${err_file_read//FILE/${fd_conf}}"
+		local estimate bytes ram_kib
+		if estimate=$(fd_mem --sort --json); then
+			bytes=`printf '%s\n' "${estimate}" | jq -er '.total_bytes | select(type == "number" and . > 0)'` || error "${err_fd_mem_estimate}"
+			ram_kib=$(awk '$1 == "MemTotal:" {print $2}' /proc/meminfo) || return $?
+			local str=${err_fd_mem_capacity//BYTES/${bytes}}
+			[[ "${ram_kib}" =~ ^[0-9]+$ && "${bytes}" =~ ^[0-9]+$ ]] && (( bytes < ram_kib * 1024 )) || error "${str//KIB/${ram_kib}}"
+		else
+			# earlier releases only provide a text topology report
+			fd_mem || return $?
 		fi
-		is_ip "${bind_address}" && args+=("--bind-address ${bind_address}")
 	fi
-	[ -n "${only_known_rpc}" ]   && args+=("--only-known-rpc")
-	[ -n "${private_rpc}" ]      && args+=("--private-rpc")
-	[ -n "${no_genesis_fetch}" ] && args+=("--no-genesis-fetch")
-	if [ -n "${no_snapshots}" ]; then
-		args+=("--no-snapshots")
-		unset no_snapshot_fetch
+	local watchdog_lock=
+	if ! fd_enabled || ! is_dryrun; then
+		# mount filesystems that are not yet mounted
+		info ${msg_mount}
+		local d
+		for d in "${dirs[@]}"; do remount "${!d}"; done
 		
-		# fixed a bug: if snapshots are disabled, accounts directory
-		# with a snapshot leftover blows up over time, so delete the
-		# snapshot leftover for the accounts to get cleaned properly
-		local d=${accounts}/snapshot
-		if [ -n "$(ls -A ${d})" ]; then
-			echo "${d}/* ${snapshots}/snapshots/*" | ${sudo} tee ${cleanup} >/dev/null
+		# set permissions for dirs located in /mnt/*
+		for d in "${dirs[@]}"; do
+			[[ "${!d}" == /mnt/* ]] && printf '%s\n' "${!d}"
+		done | cut -d/ -f1-3 | sort -u | xargs -r -d '\n' sudo chown -R "$USER:" --
+		
+		# ensure the log directory exists
+		mklog ${log}
+		
+		# play 2a,2b failover scenarios
+		watchdog_lock=${PIDFILE//NAME/watchdog}
+		pid_lock "${watchdog_lock}" "${lock_timeout}" || return $?
+		watchdog
+		
+		# tune system performance
+		sys_tuner
+		[ "${cpu_gov}" != 'disabled' ] && cpu_tuner ${cpu_gov}
+		
+		# jito-relayer
+		# check if relayer is enabled and required by the systemd unit file
+		if [ -f "${relayer}" ] && relayer_required; then
+			# do not restart if running already, as it can cause connection
+			# issues with currenlty connected remote validators
+			${cmd_relayer_status} &>/dev/null && local status=1
+			[ "${status}" != 1 ] && restart_relayer
 		fi
-	else # snapshots enabled
-		[ -n "${no_incremental_snapshots}" ] && args+=("--no-incremental-snapshots")
-		if [ "${full_snapshot_interval_slots}" -gt 0 ]; then
-			if [ -z "${no_incremental_snapshots}" ]; then
-				# only used when incremental snapshots are enabled
-				args+=("--full-snapshot-interval-slots ${full_snapshot_interval_slots}")
-			else
-				snapshot_interval_slots=${full_snapshot_interval_slots}
+	fi
+	
+	local args=() cmd
+	if fd_enabled; then
+		${cmd_sudo} "${fd_bin}" configure init all --config "${fd_conf}" || return $?
+		log "${msg_pkg_configured//PKG/firedancer}"
+	else
+		# add args from CLI: flags, options, jito, rakurai
+		
+		# agave
+		if [ -n "${bind_address}" ]; then
+			if [ "${bind_address}" == 'auto' ]; then
+				# get the external IP address
+				bind_address=$(get_wanip) || error ${err_wanip}
+			fi
+			is_ip "${bind_address}" && args+=("--bind-address ${bind_address}")
+		fi
+		[ -n "${only_known_rpc}" ]   && args+=("--only-known-rpc")
+		[ -n "${private_rpc}" ]      && args+=("--private-rpc")
+		[ -n "${no_genesis_fetch}" ] && args+=("--no-genesis-fetch")
+		if [ -n "${no_snapshots}" ]; then
+			args+=("--no-snapshots")
+			unset no_snapshot_fetch
+			
+			# fixed a bug: if snapshots are disabled, accounts directory
+			# with a snapshot leftover blows up over time, so delete the
+			# snapshot leftover for the accounts to get cleaned properly
+			local d=${accounts}/snapshot
+			if [ -n "$(ls -A ${d})" ]; then
+				echo "${d}/* ${snapshots}/snapshots/*" | ${sudo} tee ${cleanup} >/dev/null
+			fi
+		else # snapshots enabled
+			[ -n "${no_incremental_snapshots}" ] && args+=("--no-incremental-snapshots")
+			if [ "${full_snapshot_interval_slots}" -gt 0 ]; then
+				if [ -z "${no_incremental_snapshots}" ]; then
+					# only used when incremental snapshots are enabled
+					args+=("--full-snapshot-interval-slots ${full_snapshot_interval_slots}")
+				else
+					snapshot_interval_slots=${full_snapshot_interval_slots}
+				fi
+			fi
+			if [ "${snapshot_interval_slots}" -gt 0 ]; then
+				args+=("--snapshot-interval-slots ${snapshot_interval_slots}")
+			fi
+			
+			# accounts_db_hash_threads: 1 if snapshots disabled, 2-6 otherwise
+			if [ "${accounts_db_hash_threads:-0}" -lt 2 ]; then
+				unset accounts_db_hash_threads
 			fi
 		fi
-		if [ "${snapshot_interval_slots}" -gt 0 ]; then
-			args+=("--snapshot-interval-slots ${snapshot_interval_slots}")
+		if [ -n "${no_snapshot_fetch}" ]; then
+			# check if the most recent snapshot is provided and it's not
+			# older than --maximum-local-snapshot-age before setting the
+			# --no-snapshot-fetch flag, otherwise it won't start
+			local flag='--no-snapshot-fetch'
+			local str=${msg_flag_ignored} res
+			if res=$(check_snapshot); then
+				args+=(${flag})
+				str=${msg_flag_allowed}
+			fi
+			log "${res}, ${str//FLAG/${flag}}"
+		fi
+		if [ "${accounts_db_hash_threads:-0}" -gt 0 ]; then
+			args+=("--accounts-db-hash-threads ${accounts_db_hash_threads}")
+		fi
+		[ -n "${poh_pinned_cpu_core}" ] && args+=("--poh-pinned-cpu-core ${poh_pinned_cpu_core}")
+		[ -n "${xdp_cpu_cores}" ]       && args+=("--xdp-cpu-cores ${xdp_cpu_cores}")
+		[ -n "${xdp_interface}" ]       && args+=("--xdp-interface ${xdp_interface}")
+		[ -n "${xdp_zero_copy}" ]       && args+=("--xdp-zero-copy")
+		
+		# jito-solana
+		if jito_enabled; then
+			[ -n "${commission_bps}" ]        && args+=("--commission-bps ${commission_bps}")
+			empty "${block_engine_url}"       || args+=("--block-engine-url ${block_engine_url}")
+			empty "${relayer_url}"            || args+=("--relayer-url ${relayer_url}")
+			empty "${bam_url}"                || args+=("--bam-url ${bam_url}")
+			empty "${shred_receiver_address}" || args+=("--shred-receiver-address ${shred_receiver_address}")
 		fi
 		
-		# accounts_db_hash_threads: 1 if snapshots disabled, 2-6 otherwise
-		if [ "${accounts_db_hash_threads:-0}" -lt 2 ]; then
-			unset accounts_db_hash_threads
+		# jito-relayer
+		# check if relayer is enabled and required by the systemd unit file
+		if [ -f "${relayer}" ] && relayer_required; then
+			add_account_index 'program-id'
+			add_account_index_key 'AddressLookupTab1e1111111111111111111111111'
+			[ -n "${trust_relayer_packets}" ] && args+=("--trust-relayer-packets")
 		fi
-	fi
-	if [ -n "${no_snapshot_fetch}" ]; then
-		# check if the most recent snapshot is provided and it's not
-		# older than --maximum-local-snapshot-age before setting the
-		# --no-snapshot-fetch flag, otherwise it won't start
-		local flag='--no-snapshot-fetch'
-		local str=${msg_flag_ignored} res
-		if res=$(check_snapshot); then
-			args+=(${flag})
-			str=${msg_flag_allowed}
+		
+		# rakurai
+		if rakurai_enabled; then
+			[ -n "${rewards_merkle_root_authority}" ]  && args+=("--rewards-merkle-root-authority ${rewards_merkle_root_authority}")
+			[ -n "${rakurai_activation_program_id}" ]  && args+=("--rakurai-activation-program-id ${rakurai_activation_program_id}")
+			[ -n "${reward_distribution_program_id}" ] && args+=("--reward-distribution-program-id ${reward_distribution_program_id}")
+			[ -n "${banking_packet_delay_ms}" ]        && args+=("--banking-packet-delay-ms ${banking_packet_delay_ms}")
+			[ -n "${target_slot_adjustment_ms}" ]      && args+=("--target-slot-adjustment-ms ${target_slot_adjustment_ms}")
+			[ -n "${client_mode}" ]                    && args+=("--client-mode ${client_mode}")
 		fi
-		log "${res}, ${str//FLAG/${flag}}"
-	fi
-	if [ "${accounts_db_hash_threads:-0}" -gt 0 ]; then
-		args+=("--accounts-db-hash-threads ${accounts_db_hash_threads}")
-	fi
-	[ -n "${poh_pinned_cpu_core}" ] && args+=("--poh-pinned-cpu-core ${poh_pinned_cpu_core}")
-	[ -n "${xdp_cpu_cores}" ]       && args+=("--xdp-cpu-cores ${xdp_cpu_cores}")
-	[ -n "${xdp_interface}" ]       && args+=("--xdp-interface ${xdp_interface}")
-	[ -n "${xdp_zero_copy}" ]       && args+=("--xdp-zero-copy")
-	
-	# jito-solana
-	if jito_enabled; then
-		[ -n "${commission_bps}" ]        && args+=("--commission-bps ${commission_bps}")
-		empty "${block_engine_url}"       || args+=("--block-engine-url ${block_engine_url}")
-		empty "${relayer_url}"            || args+=("--relayer-url ${relayer_url}")
-		empty "${bam_url}"                || args+=("--bam-url ${bam_url}")
-		empty "${shred_receiver_address}" || args+=("--shred-receiver-address ${shred_receiver_address}")
-	fi
-	
-	# jito-relayer
-	# check if relayer is enabled and required by the systemd unit file
-	if [ -f "${relayer}" ] && relayer_required; then
-		add_account_index 'program-id'
-		add_account_index_key 'AddressLookupTab1e1111111111111111111111111'
-		[ -n "${trust_relayer_packets}" ] && args+=("--trust-relayer-packets")
-	fi
-	
-	# rakurai
-	if rakurai_enabled; then
-		[ -n "${rewards_merkle_root_authority}" ]  && args+=("--rewards-merkle-root-authority ${rewards_merkle_root_authority}")
-		[ -n "${rakurai_activation_program_id}" ]  && args+=("--rakurai-activation-program-id ${rakurai_activation_program_id}")
-		[ -n "${reward_distribution_program_id}" ] && args+=("--reward-distribution-program-id ${reward_distribution_program_id}")
-		[ -n "${banking_packet_delay_ms}" ]        && args+=("--banking-packet-delay-ms ${banking_packet_delay_ms}")
-		[ -n "${target_slot_adjustment_ms}" ]      && args+=("--target-slot-adjustment-ms ${target_slot_adjustment_ms}")
-		[ -n "${client_mode}" ]                    && args+=("--client-mode ${client_mode}")
-	fi
-	
-	# fixed a bug: The validator's identity pubkey cannot be a --known-validator
-	local pubkey=$(pubkey ${staked}) v
-	for v in "${known_id[@]}"; do
-		[ "${v}" != "${pubkey}" ] && args+=("--known-validator ${v}")
-	done
-	
-	# run the validator
-	log "${msg_log_start//CLIENT/${client}}" && ok
-	pid_unlock ${watchdog_lock}
-	
-	# firedancer
-	if fd_enabled; then
-		if [ -f "${fdctl}" ]; then
-			${cmd_fd//CMD/configure init all}
-			log "${msg_pkg_configured//PKG/fdctl}"
-			exec ${cmd_fd//CMD/run}
-		else
-			error ${err_file_read//FILE/${fdctl}}
-		fi
-	else
+		
+		# fixed a bug: The validator's identity pubkey cannot be a --known-validator
+		local pubkey=$(pubkey ${staked}) v
+		for v in "${known_id[@]}"; do
+			[ "${v}" != "${pubkey}" ] && args+=("--known-validator ${v}")
+		done
+		
 		# free up hugepages if switching from firedancer to agave
 		if [ "${free_hugepgs}" == 1 ]; then
-			if [ -f "${fdctl}" -a -d "/mnt/.fd" ]; then
-				${cmd_fd//CMD/configure fini hugetlbfs}
+			if [ -x "${fd_bin}" ] && [ -s "${fd_conf}" ]; then
+				${cmd_sudo} "${fd_bin}" configure fini hugetlbfs --config "${fd_conf}" || return $?
 				log "${msg_hugepages_freed}"
 			fi
 		fi
@@ -4431,17 +4606,26 @@ validator(){
 			fi
 		fi
 		
-		local cmd="${cmd_user} ${env_keep} ${validator} $@ "$(implode ' ' "${args[@]}")
-		log "${cmd}"
-		exec ${cmd}
+		cmd="${cmd_user} ${env_keep} ${validator} $@ "$(implode ' ' "${args[@]}")
 	fi
+	
+	# run the validator
+	log "${msg_log_start//CLIENT/${client}}" && ok
+	[ -z "${watchdog_lock}" ] || pid_unlock "${watchdog_lock}"
+	if fd_enabled; then
+		pid_unlock "${action_pidfile}" # systemd owns the running process
+		if [ "${EUID}" -eq 0 ] && ! is_dryrun; then exec "${fd_bin}" run --config "${fd_conf}"; fi
+		exec ${cmd_sudo} "${fd_bin}" run --config "${fd_conf}"
+	fi
+	log "${cmd}"
+	exec ${cmd}
 }
 # END validator
 
 # main
 [ -z "${action}" ] && action=help
 action_pidfile=${PIDFILE//NAME/${pid_action:-${action}}}
-# Service managers own daemon lifetime exclusion when exec/sudo closes these descriptors.
+# service managers own daemon lifetime exclusion when exec/sudo closes these descriptors
 pid_lock "${action_pidfile}" "${PIDWAIT:-0}"
 SECONDS=0
 ${action} "$@"

@@ -9,7 +9,7 @@ cleanup(){
 	rm -rf "$work"
 }
 trap cleanup EXIT
-awk '/^(pid_flock|pid_lock|pid_unlock|pid_cleanup|trim|start|stop|restart|rxvote|vote_off|vote_on|watchdog|update|fd_update|update_relayer|restart_relayer)\(\)\{/{copy=1} copy{print} copy && /^}$/{copy=0}' "$repo/solana.sh" > "$work/functions.sh"
+awk '/^(is_staked|pid_flock|pid_lock|pid_unlock|pid_cleanup|trim|start|stop|restart|txvote|set_vote_identity|rxvote|vote_off|vote_on|watchdog|update|update_relayer|restart_relayer)\(\)\{/{copy=1} copy{print} copy && /^}$/{copy=0}' "$repo/solana.sh" > "$work/functions.sh"
 awk '/^# main$/{copy=1; next} /^# EOF$/{copy=0} copy{print}' "$repo/solana.sh" > "$work/main.sh"
 cat > "$work/fixture.sh" <<'FIXTURE'
 #!/bin/bash
@@ -43,7 +43,7 @@ error(){ printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 elapsed(){ printf '%s' "$1"; }
 mock_mtime(){ date +%s; }
 pubkey(){ printf 'fixture-key\n'; }
-get_vote_history(){ printf '%s\n' "$fixture/vote-history.bin"; }
+get_vote_history_file(){ printf '%s\n' "$fixture/vote-history.bin"; }
 mkalias(){ printf 'fixture-alias\n'; }
 fd_sanitize(){ printf '%s\n' "$*"; }
 mock_validator(){ printf '%s\n' "$*" >> "$fixture/validator-calls"; }
@@ -103,6 +103,74 @@ nested-vote-off)
 	if bash "$fixture_driver" "$test_work" probe-watchdog "$fixture"; then exit 90; fi
 	pid_unlock "$fixture/locks/watchdog.pid"
 	bash "$fixture_driver" "$test_work" probe-watchdog "$fixture";;
+agave-send|fd-send|fd-send-failed|fd-empty-new|fd-receive|fd-forced|fd-rejected)
+	fd_enabled(){ [[ $scenario != agave-send ]]; }
+	fd_bin=mock_fd fd_conf="$fixture/config.toml"
+	printf '[failover]\nenabled = false\n' > "$fd_conf"
+	f="$fixture/vote-history.bin"
+	mock_fd(){
+		printf '%s\n' "$@" >> "$fixture/args"
+		case "$scenario" in
+			fd-send|fd-send-failed) echo final > "$f"; mv "$f" "$f.bak";;
+			fd-rejected) return 7;;
+		esac
+	}
+	case "$scenario" in
+		agave-send|fd-send|fd-send-failed)
+			mock_validator(){ echo final > "$f"; printf '%s\n' "$@" > "$fixture/args"; }
+			is_staked(){ return 0; }
+			ssh_host=peer ssh_tool=tool
+			json_rpc(){ echo ok; }
+			echo preliminary > "$f"
+			ssh_(){ if [[ "$4" == "mv -f -- "* ]]; then bash -c "$4"; return; fi; case "$5" in export) if [[ $6 == vote_history_dir ]]; then echo "$fixture"; fi;; rxvote) cp "$fixture/vote-history.bin.new" "$fixture/received";; esac; }
+			scp_(){
+				[[ $5 == "$fixture/vote-history.bin.part" ]] || return 1
+				if [[ $scenario == fd-send-failed && $4 == *.bak ]]; then echo partial > "$5"; return 1; fi
+				cp "$4" "$5"
+			}
+			if [[ $scenario == fd-send-failed ]]; then
+				if (txvote); then exit 1; fi
+				[ -s "$f.part" ] && [ ! -e "$f.new" ] && [ ! -e "$fixture/received" ] || exit 1
+				exit 0
+			fi
+			txvote
+			[ "$(cat "$fixture/received")" = final ]
+			if [[ $scenario == agave-send ]]; then
+				[ "$(xargs < "$fixture/args")" = "-l $ledger set-identity $unstaked" ]
+			else
+				[ "$(xargs < "$fixture/args")" = "set-identity $unstaked --config $fd_conf" ]
+			fi;;
+		fd-empty-new)
+			echo existing > "$f"
+			: > "$f.new"
+			state_ttl_seconds=60
+			sudo(){ [ "$1" = chown ]; }
+			err_file_missing='missing FILE'
+			if res=$(rxvote 2>&1); then exit 1; fi
+			[[ $res == *"missing $f.new"* ]]
+			[ "$(cat "$f")" = existing ]
+			[ ! -e "$fixture/args" ]
+			[ "$(readlink "$keypair")" = junk.json ];;
+		fd-receive|fd-rejected)
+			echo transferred > "$f.new"
+			state_ttl_seconds=60
+			sudo(){ [ "$1" = chown ]; }
+			if [ "$scenario" = fd-rejected ]; then
+				if (rxvote); then exit 1; fi
+				[ "$(readlink "$keypair")" = junk.json ]
+			else
+				rxvote
+				[ "$(readlink "$keypair")" = staked.json ]
+			fi
+			[ "$(cat "$f")" = transferred ]
+			[ "$(xargs < "$fixture/args")" = "set-identity $staked --vote-history-file $f --config $fd_conf" ];;
+		fd-forced)
+			json_rpc(){ if [ "$2" = getSlot ]; then echo 105; else echo '{}'; fi; }
+			jq(){ echo 90; }
+			vote_on
+			[ "$(readlink "$keypair")" = staked.json ]
+			[ "$(xargs < "$fixture/args")" = "set-identity $staked --config $fd_conf" ];;
+	esac;;
 unsafe-vote-on)
 	json_rpc(){ printf 'unknown\n'; }
 	jq(){ printf 'null\n'; }
@@ -117,6 +185,29 @@ safe-vote-on)
 	[ "$(readlink "$keypair")" = staked.json ]
 	[ -s "$fixture/validator-calls" ]
 	bash "$fixture_driver" "$test_work" probe-watchdog "$fixture";;
+native-role)
+	fd_enabled(){ return 0; }
+	fd_conf=$fixture/config.toml
+	printf '[failover]\nenabled=true\n[tiles.rpc]\nrpc_listen_port=9889\n' > "$fd_conf"
+	expected=11111111111111111111111111111111
+	pubkey(){ echo 11111111111111111111111111111111; }
+	is_pubkey(){ [[ "$1" =~ ^[1-9A-HJ-NP-Za-km-z]{32,44}$ ]]; }
+	json_rpc(){ [ "$1" = http://127.0.0.1:9889 ] && [ "$2" = getIdentity ] && printf '%s' "$reply"; }
+	reply='{"identity":"11111111111111111111111111111111"}'
+	is_staked
+	ln -sf staked.json "$keypair"
+	reply='{"identity":"22222222222222222222222222222222"}'
+	rc=0; is_staked || rc=$?; [ "$rc" = 1 ]
+	reply='{}'
+	rc=0; is_staked || rc=$?; [ "$rc" = 2 ]
+	echo '123:staked:offline:2:Y' > "$wd_data"; touch "$wd_boot"
+	implode(){ shift; echo "$*"; }
+	info(){ echo "$*" >> "$fixture/info"; }
+	watchdog
+	grep -Fq 'staked=?' "$fixture/info"
+	[ "$(cat "$wd_data")" = '123:staked:offline:2:Y' ] && [ -f "$wd_boot" ]
+	[ ! -e "$fixture/validator-calls" ]
+	bash "$fixture_driver" "$test_work" probe-watchdog "$fixture";;
 watchdog-status) watchdog status; bash "$fixture_driver" "$test_work" probe-watchdog "$fixture";;
 cancel-update|cancel-fd-update|cancel-relayer-update)
 	systemd=fixture relayerd=fixture
@@ -128,7 +219,7 @@ cancel-update|cancel-fd-update|cancel-relayer-update)
 	status=0
 	case "$scenario" in
 		cancel-update) update || status=$?; resource=validator-control;;
-		cancel-fd-update) fd_update || status=$?; resource=validator-control;;
+		cancel-fd-update) TAG_FD=v1 fd=1 update || status=$?; resource=validator-control;;
 		cancel-relayer-update) update_relayer || status=$?; resource=relayer-control;;
 	esac
 	[ "$status" -eq 23 ]
@@ -234,3 +325,13 @@ printf 'PASS: action dispatch preserves the template and separates nested resour
 new_fixture dispatch-txvote
 run dispatch-txvote
 printf 'PASS: txvote dispatch keeps watchdog coordination without replacing the template\n'
+
+for scenario in agave-send fd-send fd-send-failed fd-empty-new fd-receive fd-forced fd-rejected; do
+	new_fixture "$scenario"
+	run "$scenario"
+done
+printf 'PASS: Agave and FD publish final history, failed transfers stay unpublished, and FD handles forced and rejected switches\n'
+
+new_fixture native-role
+run native-role
+printf 'PASS: native live identity and unknown watchdog state handling\n'

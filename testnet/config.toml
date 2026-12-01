@@ -1,101 +1,103 @@
+name = "testnet"
 user = "ubuntu"
 
+[paths]
+    base = "/mnt/data/firedancer"
+    snapshots = "/mnt/snap/snapshots"
+    genesis = "/mnt/data/ledger/genesis.bin"
+    identity_key = "/home/{user}/solana-tools/keys/validator-keypair.json"
+    vote_account = "/home/{user}/solana-tools/keys/vote-account-testnet.json"
+    authorized_voter_paths = ["/home/{user}/solana-tools/keys/validator-keypair-testnet.json"]
+    vote_history = "/mnt/data/ledger"
+
 [log]
-	path = "/mnt/data/log/solana.log"
-	
-[reporting]
-	solana_metrics_config = "host=https://metrics.solana.com:8086,db=tds,u=testnet_write,p=c4fa841aa918bf8274e3e2a44d77568d9861b3ea"
-	
-[ledger]
-	path = "/mnt/data/ledger"
-	accounts_path = "/mnt/acct/accounts"
-	accounts_index_path = "/mnt/acct/accounts_index"
-	limit_size = 50_000_000
-	# Names and icons of peer validators will not be displayed in
-	# the GUI unless the program-id index is enabled, which can be
-	# done by setting
-	account_indexes = ["program-id"]
-	
+    path = "/mnt/data/log/solana.log"
+
 [gossip]
-	entrypoints = [
-		"entrypoint.testnet.solana.com:8001",
-		"entrypoint2.testnet.solana.com:8001",
-		"entrypoint3.testnet.solana.com:8001",
-	]
-	port_check = false
-	
-[rpc]
-	port = 8899
-	full_api = true
-	private = true
-	
-[snapshots]
-	minimum_snapshot_download_speed = 52428800
-	path = "/mnt/snap/snapshots"
-	incremental_path = "/mnt/snap/snapshots_inc"
-	
+    entrypoints = [
+        "entrypoint.testnet.solana.com:8001",
+        "entrypoint2.testnet.solana.com:8001",
+        "entrypoint3.testnet.solana.com:8001",
+    ]
+    port = 8001
+
 [consensus]
-	identity_path = "/home/{user}/solana-tools/keys/validator-keypair.json"
-	vote_account_path = "/home/{user}/solana-tools/keys/vote-account-testnet.json"
-	authorized_voter_paths = ["/home/{user}/solana-tools/keys/validator-keypair-testnet.json"]
-#	genesis_fetch = true
-	poh_speed_test = false
-	expected_genesis_hash = "4uhcVJyU9pJkvQyS88uRDiswHXSCkY3zQawwpjk2NsNY"
-	known_validators = [
-		"5D1fNXzvv5NjV1ysLjirC4WY92RNsVH18vjmcszZd8on",
-		"dDzy5SR3AXdYWVqbDEkVFdvSPCtS9ihF5kJkHCtXoFs",
-		"Ft5fbkqNa76vnsjYNwjDZUXoTWpP7VYm3mtsaQckQADN",
-		"eoKpUABi59aT4rR9HGS3LcMecfut9x7zJyodWWP43YQ",
-		"9QxCLckBiJc783jnMvXZubK4wH86Eqqvashtrwvcsgkv",
-	]
-	
+    expected_genesis_hash = "4uhcVJyU9pJkvQyS88uRDiswHXSCkY3zQawwpjk2NsNY"
+
+[snapshots]
+    max_full_snapshots_to_keep = 2
+    max_incremental_snapshots_to_keep = 4
+
+[snapshots.sources.gossip]
+    allow_any = false
+    allow_list = [
+        "5D1fNXzvv5NjV1ysLjirC4WY92RNsVH18vjmcszZd8on",
+        "dDzy5SR3AXdYWVqbDEkVFdvSPCtS9ihF5kJkHCtXoFs",
+        "Ft5fbkqNa76vnsjYNwjDZUXoTWpP7VYm3mtsaQckQADN",
+        "FT9QgTVo375TgDAQusTgpsfXqTosCJLfrBpoVdcbnhtS",
+        "9QxCLckBiJc783jnMvXZubK4wH86Eqqvashtrwvcsgkv",
+    ]
+
 [layout]
-	# 7442P by @bored_king
-	# 7950X by @dumbbell_fr (shred_tile_count = 1 +gui +raid0)
-#	affinitiy = "auto"
-#	agave_affinity = "auto"
-#	agave_unified_scheduler_handler_threads = 0
-#	net_tile_count = 1
-#	quic_tile_count = 1
-#	resolv_tile_count = 1
-#	verify_tile_count = 6
-#	bank_tile_count = 4
-	# Configure 2 shred tiles to handle the increased computational
-	# overhead of shred destination calculation, which scales with
-	# testnet's expanded validator peer set
-	shred_tile_count = 2
-	
-	# CPU-based settings
-	# 9124 by @bored_king
-	# affinitiy = "0-14"
-	# agave_affinity = "15-31"
-	# verify_tile_count = 1
-	# bank_tile_count = 1
-	
-	# 6226R by @rafa_tou
-	# 7950X by @meyerbro
-	# verify_tile_count = 2
-	# bank_tile_count = 1
-	
-	# 5900X by @bored_king @matthiasstakingfacilities
-	# verify_tile_count = 1
-	# bank_tile_count = 1
-	
-	# 7413 by @cr1sp4rm1n
-	# affinitiy = "1-22"
-	# agave_affinity = "23-47"
-	# bank_tile_count = 2
-	
-[tiles]
-	[tiles.bundle]
-		enabled = true
-		url = "https://testnet.block-engine.jito.wtf"
-		tip_payment_program_addr = "GJHtFqM9agxPmkeKjHny6qiRKrXZALvvFGiKf11QE7hy"
-		tip_distribution_program_addr = "DzvGET57TAgEDxvm3ERUM4GNcsAJdqjDLCne9sdfY4wf"
-		tip_distribution_authority = "7T4inmPmtNBX3MhLwJ9hFsSMnGJYYkKioVABSNTWVRuS"
-		commission_bps = 10000
-		
-#	[tiles.gui]
-#		enabled = true
-#		gui_listen_address = "127.0.0.1"
-#		gui_listen_port = 80
+    mode = "performance"
+    affinity = "auto"
+    enable_block_production = true
+    enable_snapshot_production = false
+    net_tile_count = 1
+    quic_tile_count = 1
+    resolv_tile_count = 1
+    verify_tile_count = 1
+    gossvf_tile_count = 1
+    execle_tile_count = 2
+    execrp_tile_count = 2
+    snapdc_tile_count = 1
+    snapin_tile_count = 1
+    snapzp_tile_count = 1
+    shred_tile_count = 1
+    sign_tile_count = 2
+
+[hugetlbfs]
+    max_page_size = "huge"
+
+[net]
+    provider = "auto"
+
+[tiles.quic]
+    regular_transaction_listen_port = 9001
+    quic_transaction_listen_port = 9007
+
+[tiles.shred]
+    shred_listen_port = 8003
+
+[tiles.repair]
+    repair_client_listen_port = 8701
+
+[tiles.rserve]
+    repair_serve_listen_port = 8702
+
+[tiles.bundle]
+    enabled = false
+
+[tiles.gui]
+    enabled = true
+    gui_listen_address = "127.0.0.1"
+    gui_listen_port = 80
+    max_http_connections = 32
+    max_websocket_connections = 16
+    send_buffer_size_mb = 256
+    db_size_gib = 4
+
+[tiles.rpc]
+    enabled = true
+    rpc_listen_address = "127.0.0.1"
+    rpc_listen_port = 8899
+    max_http_connections = 32
+    max_websocket_connections = 16
+    send_buffer_size_mb = 64
+
+[failover]
+    enabled = false
+
+[development.votor]
+    quic_client_listen_port = 8005
+    quic_server_listen_port = 8004
