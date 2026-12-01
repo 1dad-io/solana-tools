@@ -3753,7 +3753,7 @@ txvote(){
 	if fd_enabled && [ -e "${f}.bak" ]; then prev_backup=$(ls -di "${f}.bak") || return 1; fi
 	log "${msg_log_start//CLIENT/${client}}${tip}" && local started=`date +%s` \
 	&& { SECONDS=0; res=`scp_ "${ssh_user}" "${host}" "${ssh_port}" "${f}" "${remote}.part"` || status=1; log "${res}"; } && [ ${status} -eq 0 ] \
-	&& { str=${msg_state_transferred//FILE/${remote##*/}.part}; str=${str//REMOTE/${host}:${remote_dir}}; log "${str//TIME/$(elapsed $SECONDS)}"; } \
+	&& log "${msg_state_preflight//REMOTE/${host}:${remote_dir}}" \
 	&& { res=`${cmd_ln} 2>&1` || status=1; log "${res}"; } && [ ${status} -eq 0 ] \
 	&& { res=$("${cmd_id[@]}" 2>&1) || status=1; log "${res}"; } && [ ${status} -eq 0 ] \
 	&& { if fd_enabled && [ ! -s "${f}" ]; then [ -s "${f}.bak" ] && [ "$(ls -di "${f}.bak")" != "${prev_backup}" ] || error "${err_vote_history_final}"; f=${f}.bak; fi; } \
