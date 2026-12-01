@@ -9,7 +9,7 @@ cleanup(){
 	rm -rf "$work"
 }
 trap cleanup EXIT
-awk '/^(is_staked|pid_flock|pid_lock|pid_unlock|pid_cleanup|trim|start|stop|restart|txvote|set_vote_identity|rxvote|vote_off|vote_on|watchdog|update|update_relayer|restart_relayer)\(\)\{/{copy=1} copy{print} copy && /^}$/{copy=0}' "$repo/solana.sh" > "$work/functions.sh"
+awk '/^(read_wd|save_wd|is_staked|pid_flock|pid_lock|pid_unlock|pid_cleanup|trim|start|stop|restart|txvote|set_vote_identity|rxvote|vote_off|vote_on|watchdog|update|update_relayer|restart_relayer)\(\)\{/{copy=1} copy{print} copy && /^}$/{copy=0}' "$repo/solana.sh" > "$work/functions.sh"
 awk '/^# main$/{copy=1; next} /^# EOF$/{copy=0} copy{print}' "$repo/solana.sh" > "$work/main.sh"
 cat > "$work/fixture.sh" <<'FIXTURE'
 #!/bin/bash
@@ -185,6 +185,34 @@ safe-vote-on)
 	[ "$(readlink "$keypair")" = staked.json ]
 	[ -s "$fixture/validator-calls" ]
 	bash "$fixture_driver" "$test_work" probe-watchdog "$fixture";;
+paired-start)
+	failures=1 failures_offset=0
+	is_main(){ return 1; }
+	implode(){ shift; echo "$*"; }
+	validator(){ watchdog; }
+	# an attended standalone restart keeps the voting identity
+	ssh_host=
+	echo "123:staked:restart:0:Y" > "$wd_data"
+	touch "$wd_start"
+	ln -sf staked.json "$keypair"
+	validator
+	[ "$keypair" -ef "$staked" ]
+	[ ! -e "$wd_start" ]
+	ssh_host=peer
+	echo "123:staked:restart:0:Y" > "$wd_data"
+	touch "$wd_start"
+	validator
+	[ "$keypair" -ef "$staked" ]
+	[ ! -e "$wd_start" ]
+	echo "123:staked:restart:0:Y" > "$wd_data"
+	validator
+	[ "$keypair" -ef "$unstaked" ]
+	ln -sf staked.json "$keypair"
+	touch "$wd_boot"
+	echo "123:staked:reboot:0:Y" > "$wd_data"
+	validator
+	[ "$keypair" -ef "$unstaked" ]
+	[ -s "$fixture/validator-calls" ];;
 native-role)
 	fd_enabled(){ return 0; }
 	fd_conf=$fixture/config.toml
@@ -208,6 +236,28 @@ native-role)
 	[ "$(cat "$wd_data")" = '123:staked:offline:2:Y' ] && [ -f "$wd_boot" ]
 	[ ! -e "$fixture/validator-calls" ]
 	bash "$fixture_driver" "$test_work" probe-watchdog "$fixture";;
+peer-maintenance)
+	ssh_host=peer
+	ssh_open(){ :; }
+	ssh_close(){ :; }
+	echo '123:unstaked:delinq:0:Y' > "$wd_data"
+	[ "$(watchdog status restart)" = enabled ]
+	watchdog off restart 123-1
+	[ "$(watchdog status restart)" = disabled ]
+	watchdog on restart 123-2
+	[ "$(watchdog status restart)" = disabled ]
+	watchdog on restart 123-1
+	[ "$(watchdog status restart)" = enabled ]
+	watchdog off
+	watchdog off restart 123-3
+	watchdog on restart 123-3
+	[ "$(watchdog status restart)" = disabled ]
+	echo '123:unstaked:delinq:0:D:123-4:123-5:456:peer' > "$wd_data"
+	watchdog on restart 123-4
+	read_wd
+	[ "$ready:$owner:$peer:$token:$previous" = 'N::peer:123-5:456' ]
+	ln -sf staked.json "$keypair"
+	if (watchdog off restart 123-4); then exit 1; fi;;
 watchdog-status) watchdog status; bash "$fixture_driver" "$test_work" probe-watchdog "$fixture";;
 cancel-update|cancel-fd-update|cancel-relayer-update)
 	systemd=fixture relayerd=fixture
@@ -331,6 +381,14 @@ for scenario in agave-send fd-send fd-send-failed fd-empty-new fd-receive fd-for
 	run "$scenario"
 done
 printf 'PASS: Agave and FD publish final history, failed transfers stay unpublished, and FD handles forced and rejected switches\n'
+
+new_fixture peer-maintenance
+run peer-maintenance
+printf 'PASS: peer watchdog restores only its own restart pause\n'
+
+new_fixture paired-start
+run paired-start
+printf 'PASS: attended Agave startup preserves identity; ready paired watchdog demotes on unattended restart and reboot\n'
 
 new_fixture native-role
 run native-role

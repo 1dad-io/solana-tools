@@ -812,7 +812,11 @@ get_gov(){ [ "${cpu_gov}" != 'disabled' ] && echo ${cpu_gov} || echo ${cpu_gov_d
 monitor(){ ${cmd_user} ${env_keep} ${validator} -l ${ledger} monitor; }
 on_boot(){ date >${wd_boot} 2>/dev/null; log "$(rm -fv ${oldunit})"; }
 ps_args(){ echo `ps ax -o args | grep ${1:-.}`; }
-starter(){ if [ -z "${reboot}" ]; then ${cmd_reload} && ${cmd_start} && date >${wd_start} 2>/dev/null; else echo 'no-start'; fi; }
+starter(){
+	if [ -n "${reboot}" ]; then echo 'no-start'; return; fi
+	${cmd_reload} && date > "${wd_start}" || return 1
+	${cmd_start} || { rm -f "${wd_start}"; return 1; }
+}
 stopper(){ ${cmd_stop} || return $?; if [ -s "${oldunit}" ]; then rm -f ${oldunit} && setup_log ${log}; else echo 'no-leftover'; fi; }
 symlink(){ [[ ! -L "$2" || "$(readlink -f "$2")" != "$(readlink -f "$1")" ]] && ln -sfnv "$1" "$2"; }
 truncate(){ [ -f "$1" ] || return 0; sed -e :a -e "\$q;N;$((${2:-10}+1)),\$D;ba" -i --follow-symlinks $1 2>/dev/null; }
@@ -2064,6 +2068,41 @@ restart(){
 	if fd_enabled && { [ -n "${clean}" ] || [ "${move}" == 1 ] || [ "${link}" == 1 ]; }; then
 		error "${err_fd_restart_data}"
 	fi
+	local confirmed=0 stake_rc=0 rc_restart_staked=0 reply
+	if ! is_dryrun; then
+		is_staked || stake_rc=$?
+		case "${stake_rc}" in
+			0)
+				[ -t 0 ] || error "${err_restart_confirm}"
+				read -r -p "${msg_restart_prompt} " reply && [[ ${reply} == [Yy] ]] || { pid_unlock "${control_lock}"; return 1; }
+				confirmed=1;;
+			1) ;;
+			*) error "${err_state_unknown}";;
+		esac
+	fi
+	# the watchdog can promote this node while we wait for the restart window
+	check_restart_role(){
+		is_dryrun && return 0
+		local rc=0
+		is_staked || rc=$?
+		case "${rc}" in
+			0) [ "${confirmed}" == 1 ] || error "${err_restart_confirm}"; rc_restart_staked=1;;
+			1) return 0;;
+			*) error "${err_state_unknown}";;
+		esac
+	}
+	pause_peer_watchdog(){
+		[ "${rc_restart_staked}" == 1 ] && [ -n "${ssh_host}" ] && [ -z "${reboot}" ] || return 0
+		local state stamp stake event times ready owner token previous peer
+		state=$(ssh_ "${ssh_user}" "${ssh_host}" "${ssh_port}" "${ssh_tool}" watchdog status restart) || return 1
+		case "${state}" in disabled) return 0;; enabled) ;; *) return 1;; esac
+		read_wd
+		[ -z "${token}" ] || return 1
+		token=$(date +%s)-$$
+		peer=${ssh_host}
+		save_wd
+		ssh_ "${ssh_user}" "${ssh_host}" "${ssh_port}" "${ssh_tool}" watchdog off restart "${token}"
+	}
 	# prepare the cleanup
 	[ "${clean}" == 'all' ] && clean='ledger,accounts,snapshots'
 	local arr=(`echo ${clean} | tr ',' "\n"`) args=() d v
@@ -2122,7 +2161,7 @@ restart(){
 	[ -z "${now}" ] && info ${msg_restart_window}
 	local status=0 watchdog_locked=0
 	wait4r && pid_lock "${watchdog_lock}" "${lock_timeout}" && watchdog_locked=1 \
-	&& stopper && ${cmd_move} && ${cmd_link} && clean_data && ${cmd_reboot} \
+	&& check_restart_role && { pause_peer_watchdog || error "${err_peer_watchdog}"; } && stopper && ${cmd_move} && ${cmd_link} && clean_data && ${cmd_reboot} \
 	&& pid_unlock "${watchdog_lock}" && watchdog_locked=0 && starter && ok || status=$?
 	if [ "${watchdog_locked}" == 1 ]; then pid_unlock "${watchdog_lock}"; fi
 	pid_unlock "${control_lock}"
@@ -3863,6 +3902,24 @@ vote_on(){
 	wait4e $1 && rxvote
 }
 
+read_wd(){
+	stamp= stake= event= times=0 ready=N owner= token= previous= peer=
+	local row
+	if [ -f "${wd_data}" ]; then
+		IFS= read -r row < "${wd_data}" || error "${err_state_unknown}"
+		IFS=: read -r stamp stake event times ready owner token previous peer <<< "${row}"
+		[ -n "${ready}" ] || error "${err_state_unknown}"
+	fi
+}
+
+save_wd(){
+	local row="${stamp}:${stake}:${event}:${times}:${1:-${ready}}"
+	if [ -n "${owner}${token}" ]; then row+=":${owner}:${token}:${previous}:${peer}"; fi
+	# all callers hold the watchdog lock
+	printf '%s\n' "${row}" | ${sudo} tee "${wd_data}.tmp" >/dev/null &&
+		${sudo} mv -f "${wd_data}.tmp" "${wd_data}" || error "${err_peer_watchdog}"
+}
+
 watchdog(){
 	is_dryrun || is_linux || { warn ${err_unsupported_os}; return; }
 	local watchdog_lock=${PIDFILE//NAME/watchdog}
@@ -3912,27 +3969,25 @@ watchdog(){
 	SENDER=$(mkalias $(pubkey ${unstaked}))
 	
 	# get the latest failover state
-	local stamp stake event times ready
-	init_wd(){ stamp=; stake=; event=; times=0; ready=N; }; init_wd
-	save_wd(){ echo "${stamp}:${stake}:${event}:${times}:${1:-${ready}}" | ${sudo} tee ${wd_data} >/dev/null; }
-	# read_wd() is below
-	if [ -f "${wd_data}" ]; then
-		local str=$(<${wd_data})
-		IFS=':'; local arr=(${str}); unset IFS
-		if [ ${#arr[@]} -eq 5 ]; then
-			stamp=${arr[0]} # [0-9] last seen unix timestamp
-			stake=${arr[1]} # staked,unstaked
-			event=${arr[2]} # bindip,delinq,norpc,offline,reboot,restart
-			times=${arr[3]} # [0-9] number of consecutive failures
-			ready=${arr[4]} # D=disabled,N=no,R=readycheck,Y=yes,[0-9]=cooldown
-		fi 
-	fi
-	
+	local stamp stake event times ready owner token previous peer
+	init_wd(){ stamp=; stake=; event=; times=0; ready=N; }
+	read_wd
+
 	# process the subcommand
 	local rpc_host=localhost
 	unset LOG
 	case "$1" in
 	off)
+		if [ "$2" == restart ]; then
+			[[ "$3" =~ ^[0-9]+-[0-9]+$ ]] || error "${err_arg}"
+			local peer_rc=0
+			is_staked || peer_rc=$?
+			[ "${peer_rc}" == 1 ] || error "${err_state_unknown}"
+			if [ "${ready}" == D ]; then pid_unlock "${watchdog_lock}"; return 0; fi
+			owner=$3
+		else
+			owner=
+		fi
 		# init_wd is disabled to preserve the last event
 		save_wd 'D'
 		[ -n "${ssh_host}" ] && ssh_close "${ssh_user}" "${ssh_host}" "${ssh_port}"
@@ -3940,7 +3995,14 @@ watchdog(){
 		pid_unlock "${watchdog_lock}"
 		return 0;;
 	on)
+		if [ "$2" == restart ]; then
+			[[ "$3" =~ ^[0-9]+-[0-9]+$ ]] || error "${err_arg}"
+			if [ "${owner}" != "$3" ]; then
+				pid_unlock "${watchdog_lock}"; return 0
+			fi
+		fi
 		[ -f "${wd_boot}" ] && ${sudo} rm -f ${wd_boot}
+		owner=
 		init_wd
 		save_wd 'N'
 		[ -n "${ssh_host}" ] && ssh_open "${ssh_user}" "${ssh_host}" "${ssh_port}"
@@ -3948,6 +4010,13 @@ watchdog(){
 		pid_unlock "${watchdog_lock}"
 		return 0;;
 	status)
+		if [ "$2" == restart ]; then
+			local peer_rc=0
+			is_staked || peer_rc=$?
+			[ "${peer_rc}" == 1 ] || error "${err_state_unknown}"
+			if [ "${ready}" == D ]; then echo disabled; else echo enabled; fi
+			pid_unlock "${watchdog_lock}"; return 0
+		fi
 		case ${ready} in
 		D) info ${msg_wd_disabled};;
 		R) info ${msg_wd_disabled_recheck};;
@@ -4017,6 +4086,27 @@ watchdog(){
 				[ "${delinquent}" == false ] && delinquent=N
 				data+=("delinq=${delinquent}")
 				data+=("vote=${last_vote}")
+			fi
+			# restore the peer only after two healthy observations show voting progress
+			if [ -n "${token}" ]; then
+				local live vote_key vote params
+				if [ "${peer}" == "${ssh_host}" ] && [ "${role}" == Y ] && [ "${rpc}" == Y ] &&
+				   [ "${delinquent}" == N ] &&
+				   live=$(json_rpc localhost getIdentity | jq -er '.identity') && [ "${live}" == "$(pubkey "${staked}")" ] &&
+				   vote_key=$(pubkey "${vote_acc}") && is_pubkey "${vote_key}" &&
+				   params=$(printf '[{"votePubkey":"%s","commitment":"confirmed"}]' "${vote_key}") &&
+				   vote=$(json_rpc localhost getVoteAccounts "${params}" | jq -er --arg id "${live}" --arg key "${vote_key}" '.current[] | select(.nodePubkey == $id and .votePubkey == $key) | .lastVote') &&
+				   [[ "${vote}" =~ ^[0-9]+$ ]]; then
+					if [[ "${previous}" =~ ^[0-9]+$ ]] && (( vote > previous )); then
+						if ssh_ "${ssh_user}" "${peer}" "${ssh_port}" "${ssh_tool}" watchdog on restart "${token}"; then
+							peer= token= previous=
+						else
+							warn "${err_peer_watchdog}"
+						fi
+					elif [ -z "${previous}" ]; then
+						previous=${vote}
+					fi
+				fi
 			fi
 		elif [ "${role}" != "?" ] && [ "${ready}" != D ]; then # invoked by main::validator on restart
 			local restart=Y
