@@ -2362,8 +2362,11 @@ update(){
 			
 			if [ "$PATCH_BUILD" != 1 ]; then
 				# build & make install
-				[ "${setup_cli_full}" == 1 ] || local arg='--no-build-dev-bins --no-build-deprecated-bins --no-build-platform-tools'
-				CI_COMMIT=$(git rev-parse HEAD) scripts/cargo-install-all.sh ${arg} $TARGET
+				local install_args=()
+				if [ "${setup_cli_full}" != 1 ]; then
+					install_args+=(--no-build-dev-bins --no-build-deprecated-bins)
+				fi
+				CI_COMMIT=$(git rev-parse HEAD) scripts/cargo-install-all.sh "${install_args[@]}" "$TARGET"
 			fi
 			
 			# set new active_release
