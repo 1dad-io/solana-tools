@@ -428,6 +428,9 @@ save_conf(){
 }
 # END config
 
+# keep the configured override before unit flags are parsed
+proxy_private_rpc=${private_rpc}
+
 # BEGIN options-cli
 opt_val(){ echo "$1" | sed -e 's%^--[^=]*=%%g; s%^-[^=]*=%%g'; }
 known_id=()
@@ -687,7 +690,7 @@ while test $# -gt 0; do
 	rakurai-status|\
 	jito-reload|relayer|restart-relayer|update-relayer|\
 	dz|\
-	setup|\
+	rpc-proxy|setup|\
 	txvote|rxvote|vote-off|vote-on|watchdog|\
 	cpu-tuner|sys-tuner|validator)
 		# isolate action from subcommands
@@ -1111,6 +1114,7 @@ help(){
 	echo -e "        ${CG}restart${NC} [restart flags]    Restart validator safely within the restart window"
 	echo -e "        ${CG}restart-relayer${NC} [--now]    Restart relayer safely within the restart window"
 	echo -e "        ${CG}rxvote${NC}                     Transition identity from the voting validator"
+	echo -e "        ${CG}rpc-proxy${NC} check|stage|apply   Validate, preview or configure the RPC proxy"
 	echo -e "        ${CG}setup${NC} [--unstaked]         Setup a validator by installing prerequisites"
 	echo -e "        ${CG}slots${NC} [EPOCH] [-q]         Show leader schedule (use -q for a quick view)"
 	echo -e "        ${CG}stakes${NC}                     Fetch the validator stakes by the vote account"
@@ -1396,6 +1400,13 @@ bind(){
 	cp_conf /etc/ssh/sshd_config && sudo systemctl restart ssh
 	info ${msg_pkg_configured//PKG/sshd}
 	
+	# publish proxy trust before replacing the current peer firewall grants
+	if [ "${rpc_proxy:-0}" = 1 ]; then
+		proxy_load
+		pid_lock "${PIDFILE//NAME/rpc_proxy}" "${lock_timeout}"
+		(ssh_host=${bindip}; rpc_proxy_apply apply) || error "${err_rpc_proxy_apply}"
+	fi
+
 	# configure ufw to allow connections from `bindip`
 	if [ "${setup_ufw}" == 1 ]; then
 		# cleanup
@@ -2062,6 +2073,11 @@ stop(){
 
 restart(){
 	is_dryrun || is_linux || { warn ${err_unsupported_os}; return; }
+	if [ "${rpc_proxy:-0}" != 0 ]; then
+		proxy_load
+		rpc_proxy_ready
+		rpc_proxy_unit_args || error "${err_rpc_proxy_port}"
+	fi
 	local control_lock=${PIDFILE//NAME/validator-control} watchdog_lock=${PIDFILE//NAME/watchdog}
 	pid_lock "${control_lock}" "${lock_timeout}"
 	
@@ -2856,6 +2872,8 @@ dz(){
 setup(){
 	is_dryrun || is_linux || { warn ${err_unsupported_os}; return; }
 	LOG=y
+	
+	if [ "${rpc_proxy:-0}" != 0 ]; then proxy_load; rpc_proxy_ready; fi
 	
 	# reconfigure
 	[ $# -eq 0 ] && menu_useradd || { menu_usermod $1 && menu_userdel $1; }
@@ -4513,6 +4531,28 @@ EOF"
 	ok ${msg_sys_tuned}
 }
 
+proxy_load(){
+	source "${tool%/*}/modules/rpc-proxy.sh" || error "${err_rpc_proxy_apply}"
+	rpc_proxy_check
+}
+
+rpc_proxy(){
+	[ "$#" -le 2 ] || error "${err_arg}"
+	if [ -n "$2" ]; then
+		# test the proposed host config before enabling it for validator startup
+		local CFGFILE=$2 previous_moniker=${moniker} previous_systemd=${systemd}
+		[ -s "${CFGFILE}" ] || error "${err_file_read//FILE/${CFGFILE}}"
+		read_conf
+		[ "${moniker}" = "${previous_moniker}" ] && [ "${systemd}" = "${previous_systemd}" ] || error "${err_rpc_proxy_config}"
+		proxy_private_rpc=${private_rpc}
+	fi
+	proxy_load
+	case "$1" in
+		check|stage|apply) rpc_proxy_apply "$1" || error "${err_rpc_proxy_apply}";;
+		*) error "${err_arg}";;
+	esac
+}
+
 add_account_index(){ in_array $1 "${args[@]}" || args+=("--account-index $1"); }
 add_account_index_key(){ in_array $1 "${args[@]}" || args+=("--account-index-include-key $1"); }
 validator(){
@@ -4523,6 +4563,14 @@ validator(){
 		return 0
 	fi
 	
+	if [ "${rpc_proxy:-0}" != 0 ]; then
+		proxy_load
+		rpc_proxy_ready
+		local proxy_args=()
+		rpc_proxy_args "$@"
+		set -- "${proxy_args[@]}"
+		local private_rpc=
+	fi
 	is_virt || info ${msg_vm_false}
 	
 	if fd_enabled; then
